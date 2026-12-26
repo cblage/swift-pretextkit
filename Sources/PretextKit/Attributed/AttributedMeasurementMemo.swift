@@ -140,8 +140,22 @@ final class AttributedMeasurementMemo {
     private var fonts: [UnsafeRawPointer?: Font] = [:]
     private var estimatedBytes = 0
     private var generation = 0
+    private var paletteBuilder: CompactMeasurements.PaletteBuilder?
 
     var isEnabled: Bool { byteLimit > 0 }
+
+    // Only the owning worker trains a palette. Its lookup and arithmetic rows share the
+    // existing byte limit with the word memo. A preparation only retains published values.
+    var measurementPalette: CompactMeasurements.PaletteBuilder? {
+        if let paletteBuilder { return paletteBuilder }
+        guard rotationBytes != nil, isEnabled,
+            let builder = CompactMeasurements.PaletteBuilder(
+                availableBytes: byteLimit - estimatedBytes)
+        else { return nil }
+        estimatedBytes += builder.reservedBytes
+        paletteBuilder = builder
+        return builder
+    }
 
     init(byteLimit: Int) {
         self.byteLimit = byteLimit
@@ -192,6 +206,7 @@ final class AttributedMeasurementMemo {
             recent = FirstUses()
             older = FirstUses()
             fonts.removeAll()
+            paletteBuilder = nil
             estimatedBytes = 0
             generation &+= 1
             needsFont = keepFont

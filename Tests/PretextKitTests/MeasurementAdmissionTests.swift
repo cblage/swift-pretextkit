@@ -1,6 +1,7 @@
 import CoreText
 import Foundation
 import XCTest
+import os
 
 @testable import PretextKit
 
@@ -175,5 +176,219 @@ final class MeasurementAdmissionTests: XCTestCase {
             _ = width(String(repeating: "x", count: 4096) + suffix, in: memo, miss: 7)
         }
         check()
+    }
+
+    // MARK: - Published measurements
+
+    private static func paragraphs() -> [NSMutableAttributedString] {
+        let words = [
+            "a", "path", "through", "green", "fields", "under", "the", "morning",
+            "sun", "beside", "two", "old", "birch", "trees", "and", "water",
+        ]
+        let font = CTFontCreateWithName("Helvetica" as CFString, 16, nil)
+        return words.indices.map { start in
+            let rotated = words.dropFirst(start) + words.prefix(start)
+            let phrase = rotated.joined(separator: " ")
+            return NSMutableAttributedString(
+                string: Array(repeating: phrase, count: 4).joined(separator: " "),
+                attributes: [NSAttributedString.Key("NSFont"): font])
+        }
+    }
+
+    private static func sharedPair(_ messages: [PreparedAttributedText]) -> (Int, Int)? {
+        var first: [ObjectIdentifier: Int] = [:]
+        for (index, message) in messages.enumerated() {
+            guard let palette = message.sharedPalette else { continue }
+            let id = ObjectIdentifier(palette)
+            if let other = first[id] { return (other, index) }
+            first[id] = index
+        }
+        return nil
+    }
+
+    func testPaletteIsChargedOnceAndReleasedWithTheLastPreparation() throws {
+        weak var releasedSource: NSMutableAttributedString?
+        weak var releasedMemo: Memo?
+        weak var palette: AnyObject?
+        try autoreleasepool {
+            let pair = try autoreleasepool { () throws -> [(PreparedAttributedText, String)] in
+                let memo = Memo(workerByteLimit: 256 << 20)
+                releasedMemo = memo
+                let sources = Self.paragraphs()
+                let messages = sources.map { source in
+                    prepareAttributed(
+                        source, measurer: AttributedSegmentMeasurer(source: source, memo: memo))
+                }
+                let (a, b) = try XCTUnwrap(Self.sharedPair(messages))
+                XCTAssertFalse(sources[a] === sources[b])
+                XCTAssertNotEqual(sources[a].string, sources[b].string)
+                palette = messages[a].sharedPalette
+                XCTAssertTrue(messages[b].sharedPalette === palette)
+                XCTAssertGreaterThan(messages[a].sharedPaletteBytes, 0)
+                XCTAssertEqual(messages[a].sharedPaletteBytes, messages[b].sharedPaletteBytes)
+
+                var unique: [ObjectIdentifier: Int] = [:]
+                var owned = 0
+                var standalone = 0
+                for (source, message) in zip(sources, messages) {
+                    let local = prepareAttributed(
+                        source,
+                        measurer: AttributedSegmentMeasurer(
+                            source: source, memo: Memo(workerByteLimit: 0)))
+                    XCTAssertNil(local.sharedPalette)
+                    XCTAssertEqual(local.sharedPaletteBytes, 0)
+                    XCTAssertEqual(local.ownedStorageBytes, local.estimatedStorageBytes)
+                    let cold = message.estimatedStorageBytes
+                    XCTAssertEqual(Reading(message), Reading(local))
+                    XCTAssertEqual(message.estimatedStorageBytes, cold)
+                    standalone += local.estimatedStorageBytes
+                    owned += message.ownedStorageBytes
+                    XCTAssertEqual(
+                        message.estimatedStorageBytes,
+                        message.ownedStorageBytes + message.sharedPaletteBytes)
+                    if let owner = message.sharedPalette {
+                        unique[ObjectIdentifier(owner)] = message.sharedPaletteBytes
+                    }
+                }
+                XCTAssertLessThan(owned + unique.values.reduce(0, +), standalone)
+                releasedSource = sources[a]
+                let result = [a, b].map { (messages[$0], sources[$0].string) }
+                sources[a].mutableString.setString("edited")
+                sources[b].mutableString.setString("")
+                return result
+            }
+            XCTAssertNil(releasedSource)
+            XCTAssertNil(releasedMemo)
+            XCTAssertNotNil(palette)
+            let first = pair[0].0
+            let other = pair[1].0
+            let cold = other.estimatedStorageBytes
+            let original = first.ownedStorageBytes
+            let zoom = first.scaled(by: 1.3)
+            let twice = zoom.scaled(by: 1.1)
+            let expected = (0..<first.segmentCount).map {
+                ((first.width(at: $0) * 1.3) * 1.1).bitPattern
+            }
+            XCTAssertEqual(twice.widths.map(\.bitPattern), expected)
+            XCTAssertEqual(first.ownedStorageBytes, original)
+            XCTAssertEqual(first.segments.joined(), pair[0].1)
+            XCTAssertGreaterThan(first.ownedStorageBytes, original)
+            XCTAssertEqual(other.estimatedStorageBytes, cold)
+            XCTAssertEqual(other.segments.joined(), pair[1].1)
+            XCTAssertTrue(first.sharedPalette === other.sharedPalette)
+        }
+        XCTAssertNil(palette)
+    }
+
+    private struct Reading: Sendable, Equatable {
+        let widths: [UInt32]
+        let ascents: [UInt32]
+        let descents: [UInt32]
+        let kinds: [SegmentBreakKind]
+        let offsets: [Int]
+        let end: LayoutCursor?
+        let bounds: LineWidthBounds?
+
+        init(_ text: PreparedAttributedText) {
+            let indices = 0..<text.segmentCount
+            widths = indices.map { text.width(at: $0).bitPattern }
+            let metrics = indices.map { text.metrics(at: $0) }
+            ascents = metrics.map { $0.ascent.bitPattern }
+            descents = metrics.map { $0.descent.bitPattern }
+            kinds = indices.map { text.kind(at: $0) }
+            offsets = (0...text.segmentCount).map {
+                text.utf16Offset(of: LayoutCursor(segmentIndex: $0, graphemeIndex: 0))
+            }
+            let line = layoutNextLine(text, start: .start, maxWidth: 113)
+            end = line?.end
+            bounds = line?.bounds
+        }
+    }
+
+    private struct Observations: Sendable {
+        let expected: [Reading]
+        let actual: [Int: [Reading]]
+        let misses: [Float]
+        let entered: Bool
+        let storageUnchanged: Bool
+    }
+
+    private static func readAcrossRotation() -> Observations? {
+        let sources = paragraphs()
+        let messages = sources.map { prepareAttributed($0) }
+        guard let (a, b) = sharedPair(messages) else { return nil }
+        let readers = [messages[a], messages[b]]
+        let bytes = readers.map(\.estimatedStorageBytes)
+        let expected = [a, b].map { index in
+            let source = sources[index]
+            return Reading(
+                prepareAttributed(
+                    source,
+                    measurer: AttributedSegmentMeasurer(
+                        source: source, memo: Memo(workerByteLimit: 0))))
+        }
+        // Only private threads wait. The writer stays inside prepare until each reader finishes
+        // its first walk, then rotates both first-use generations before the second walk.
+        let preparing = DispatchGroup()
+        let observed = DispatchGroup()
+        let rotated = DispatchGroup()
+        let finished = DispatchGroup()
+        let results = OSAllocatedUnfairLock(initialState: [Int: [Reading]]())
+        preparing.enter()
+        rotated.enter()
+        for (index, text) in readers.enumerated() {
+            observed.enter()
+            finished.enter()
+            Thread.detachNewThread {
+                preparing.wait()
+                let first = Reading(text)
+                observed.leave()
+                rotated.wait()
+                let second = Reading(text)
+                results.withLock { $0[index] = [first, second] }
+                finished.leave()
+            }
+        }
+        let next = NSAttributedString(string: "fresh glyphs outside the vocabulary \u{FFFC}")
+        var entered = false
+        _ = prepareAttributed(next) { _ in
+            if !entered {
+                entered = true
+                preparing.leave()
+                observed.wait()
+            }
+            return AttachmentMetrics(width: 31, ascent: 20, descent: 6)
+        }
+        if !entered { preparing.leave() }
+        let memo = Memo.current
+        func probe(_ key: String, _ miss: Float) -> Float {
+            memo.measure(key, style: .init(font: nil, kern: nil)) {
+                .init(width: miss, ascent: 1, descent: 1)
+            }.width
+        }
+        let first = probe("rotation probe", 1)
+        for key in ["x", "y"] {
+            _ = probe(String(repeating: key, count: attributedMeasurementCacheByteLimit / 2048), 0)
+        }
+        let second = probe("rotation probe", 2)
+        rotated.leave()
+        finished.wait()
+        return Observations(
+            expected: expected, actual: results.withLock { $0 }, misses: [first, second],
+            entered: entered, storageUnchanged: bytes == readers.map(\.estimatedStorageBytes))
+    }
+
+    func testConcurrentPublicReadsDuringPreparationAndAfterRotation() async throws {
+        let result: Observations? = await withCheckedContinuation { completed in
+            Thread.detachNewThread { completed.resume(returning: Self.readAcrossRotation()) }
+        }
+        let reads = try XCTUnwrap(result, "Two different public preparations must share a palette")
+        XCTAssertTrue(reads.entered)
+        XCTAssertEqual(reads.misses, [1, 2])
+        XCTAssertTrue(reads.storageUnchanged)
+        XCTAssertEqual(reads.actual.count, reads.expected.count)
+        for (index, expected) in reads.expected.enumerated() {
+            XCTAssertEqual(reads.actual[index], [expected, expected])
+        }
     }
 }

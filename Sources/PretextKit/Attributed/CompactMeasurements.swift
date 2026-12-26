@@ -25,7 +25,11 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
     /// fields recovers every original Float bit. Other tables retain full items.
     struct PackedItem: Sendable {
         private static let widthMask: UInt32 = 0x43FF_FFE0
-        private let bits: UInt32
+        fileprivate let bits: UInt32
+
+        fileprivate init(bits: UInt32) {
+            self.bits = bits
+        }
 
         static func fits(_ item: Item) -> Bool {
             item.width.bitPattern & ~widthMask == 0 && item.units < 32
@@ -51,6 +55,7 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
     }
 
     case direct(widths: [Float], kinds: [SegmentBreakKind])
+    case shared(SharedCodes)
     case packedBytes([UInt8], [PackedItem])
     case packedWords([UInt16], [PackedItem])
     case bytes([UInt8], [Item])
@@ -63,13 +68,15 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
     /// replacement, including its table and offsets, needs fewer bytes.
     static func pack(
         widths: [Float], kinds: [SegmentBreakKind], ends: inout TextEnds,
-        metrics: inout VerticalMetrics
+        metrics: inout VerticalMetrics, memo: AttributedMeasurementMemo? = nil
     ) -> Self {
         let direct = Self.direct(widths: widths, kinds: kinds)
         let count = widths.count
         guard count > 0 else { return direct }
         let directBytes =
             direct.valueBytes + direct.sharedBytes + ends.bufferBytes + metrics.indexBytes
+        let builder = memo?.measurementPalette
+        builder?.begin()
         var selectors: [UInt8] = []
         if case .indexed(_, let indices) = metrics { selectors = indices }
 
@@ -101,6 +108,8 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
                 slot = next
                 slots[key] = slot
                 table.append(item)
+                // Probe once per distinct row, using the exact key already computed above.
+                if UInt8(exactly: slot) != nil { builder?.record(key) }
             }
 
             if words.isEmpty, let byte = UInt8(exactly: slot) {
@@ -117,16 +126,22 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
             start = end
         }
 
-        // The growing dictionary and spare table capacity belong only to preparation.
+        // A shared buffer keeps its byte indices and exceptions in a single allocation.
+        let boundaries = offsets.frozen
         let result: Self
-        if narrow {
+        if words.isEmpty, let builder,
+            let shared = builder.encode(
+                table: table, codes: bytes, narrow: narrow,
+                availableBytes: directBytes - boundaries.bufferBytes)
+        {
+            result = .shared(shared)
+        } else if narrow {
             let items = table.map(PackedItem.init)
             result = words.isEmpty ? .packedBytes(bytes, items) : .packedWords(words, items)
         } else {
             let items = table.withUnsafeBufferPointer { Array($0) }
             result = words.isEmpty ? .bytes(bytes, items) : .words(words, items)
         }
-        let boundaries = offsets.frozen
         guard result.valueBytes + result.sharedBytes + boundaries.bufferBytes < directBytes else {
             return direct
         }
@@ -135,11 +150,17 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
         return result
     }
 
+    var palette: Palette? {
+        if case .shared(let shared) = self { return shared.palette }
+        return nil
+    }
+
     var startIndex: Int { 0 }
 
     var endIndex: Int {
         switch self {
         case .direct(let widths, _): return widths.count
+        case .shared(let shared): return shared.count
         case .packedBytes(let codes, _), .bytes(let codes, _): return codes.count
         case .packedWords(let codes, _), .words(let codes, _): return codes.count
         }
@@ -150,6 +171,7 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
         switch self {
         case .direct(let widths, let kinds):
             return Item(width: widths[index], units: 0, kind: kinds[index], metric: 0)
+        case .shared(let shared): return shared.item(Int(shared.storage[index]))
         case .packedBytes(let codes, let items): return items[Int(codes[index])].unpacked()
         case .packedWords(let codes, let items): return items[Int(codes[index])].unpacked()
         case .bytes(let codes, let items): return items[Int(codes[index])]
@@ -170,6 +192,8 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
     func boundary(_ index: Int, ends: TextEnds) -> Int {
         switch self {
         case .direct: return ends.boundary(index)
+        case .shared(let shared):
+            return Self.boundary(index, ends: ends, codes: shared.storage) { shared.item($0).units }
         case .packedBytes(let codes, let items):
             return Self.boundary(index, ends: ends, codes: codes) { items[$0].units }
         case .packedWords(let codes, let items):
@@ -190,6 +214,7 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
     var valueBytes: Int {
         switch self {
         case .direct(let widths, _): return preparedBufferBytes(widths)
+        case .shared: return 0
         case .packedBytes(_, let items), .packedWords(_, let items):
             return preparedBufferBytes(items)
         case .bytes(_, let items), .words(_, let items): return preparedBufferBytes(items)
@@ -199,6 +224,7 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
     var sharedBytes: Int {
         switch self {
         case .direct(_, let kinds): return preparedBufferBytes(kinds)
+        case .shared(let shared): return preparedBufferBytes(shared.storage)
         case .packedBytes(let codes, _), .bytes(let codes, _): return preparedBufferBytes(codes)
         case .packedWords(let codes, _), .words(let codes, _): return preparedBufferBytes(codes)
         }
@@ -208,6 +234,10 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
         switch self {
         case .direct(let widths, let kinds):
             return .direct(widths: scaledWidths ?? widths.map { $0 * factor }, kinds: kinds)
+        case .shared(let shared):
+            let slots = shared.palette.items.count + shared.exceptionCount
+            let items = (0..<slots).map { shared.item($0).scaled(by: factor) }
+            return .bytes(Array(shared.storage.prefix(shared.count)), items)
         case .packedBytes(let codes, let items):
             return .bytes(codes, items.map { $0.unpacked().scaled(by: factor) })
         case .packedWords(let codes, let items):
@@ -216,6 +246,155 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
             return .bytes(codes, items.map { $0.scaled(by: factor) })
         case .words(let codes, let items):
             return .words(codes, items.map { $0.scaled(by: factor) })
+        }
+    }
+}
+
+// MARK: - Shared arithmetic
+
+extension CompactMeasurements {
+    /// Only numeric rows cross preparations. In particular a metric selector indexes the
+    /// reading message's own pairs. The worker's mutable lookup never enters this object.
+    final class Palette: Sendable {
+        let items: [Item]
+
+        init(_ items: [Item]) { self.items = items }
+
+        var bytes: Int {
+            16 + MemoryLayout<[Item]>.stride + preparedBufferBytes(items)
+        }
+    }
+
+    /// The first bytes are the token codes, then the private rows, then two bytes for the
+    /// number of private rows and their stride. A palette hit never touches the private tail.
+    struct SharedCodes: Sendable {
+        let storage: [UInt8]
+        let palette: Palette
+
+        var exceptionCount: Int { Int(storage[storage.count - 2]) }
+        private var stride: Int { Int(storage[storage.count - 1]) }
+        var count: Int { storage.count - 2 - exceptionCount * stride }
+
+        @inline(__always)
+        func item(_ slot: Int) -> Item {
+            if slot < palette.items.count { return palette.items[slot] }
+            return exception(slot - palette.items.count)
+        }
+
+        private func exception(_ index: Int) -> Item {
+            let offset = count + index * stride
+            // The token count need not align the numeric tail. Both encoding and reading
+            // use native byte order, and neither pointer outlives its buffer access.
+            return storage.withUnsafeBytes { bytes in
+                if stride == MemoryLayout<UInt32>.stride {
+                    let bits = bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                    return PackedItem(bits: bits).unpacked()
+                }
+                let key = bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self)
+                return Item(
+                    width: Float(bitPattern: UInt32(truncatingIfNeeded: key)),
+                    units: UInt16(truncatingIfNeeded: key >> 32),
+                    kind: SegmentBreakKind(rawValue: UInt8(truncatingIfNeeded: key >> 48))!,
+                    metric: UInt8(truncatingIfNeeded: key >> 56))
+            }
+        }
+    }
+
+    /// One worker learns a prefix of the byte address space. A full memo reset releases the
+    /// builder. Readers keep the frozen palette alive independently of the worker.
+    final class PaletteBuilder {
+        private static let addressCount = Int(UInt8.max) + 1
+        private var positions: [UInt64: UInt16] = [:]
+        private var draft: [Item] = []
+        private var matches: [UInt16] = []
+        private var published: Palette?
+        private var remainingCost = 0
+        private(set) var reservedBytes = 0
+
+        init?(availableBytes: Int) {
+            guard availableBytes > Self.addressCount * MemoryLayout<Item>.stride else {
+                return nil
+            }
+            positions.reserveCapacity(Self.addressCount)
+            draft.reserveCapacity(Self.addressCount)
+            matches.reserveCapacity(Self.addressCount)
+            // The full address space bounds both the worker lookup and its single palette.
+            // The bucket charge includes spare buckets and the allocation headers.
+            reservedBytes =
+                160 + positions.capacity * 16
+                + preparedBufferBytes(draft) + preparedBufferBytes(matches)
+            guard reservedBytes < availableBytes else { return nil }
+        }
+
+        // All caller callbacks finish before packing. Only this worker uses the remapping
+        // scratch, and even an early return from packing starts the next text with no matches.
+        func begin() { matches.removeAll(keepingCapacity: true) }
+
+        func record(_ key: UInt64) {
+            matches.append(positions[key] ?? UInt16.max)
+        }
+
+        private func freeze(_ table: [Item]) -> Palette? {
+            if let published { return published }
+            let complete = !matches.contains(UInt16.max)
+            if !complete, draft.count + table.count <= Self.addressCount {
+                for i in table.indices where matches[i] == UInt16.max {
+                    positions[table[i].key] = UInt16(draft.count)
+                    draft.append(table[i])
+                }
+                return nil
+            }
+            // Leave room for the incoming table's local rows. A complete match can use
+            // every slot. No existing text ever observes a change to its palette.
+            let prefix = complete ? draft.count : Self.addressCount - table.count
+            guard prefix > 0 else { return nil }
+            let palette = Palette(draft.withUnsafeBufferPointer { Array($0.prefix(prefix)) })
+            draft = []
+            published = palette
+            remainingCost = palette.bytes
+            return palette
+        }
+
+        func encode(
+            table: [Item], codes: [UInt8], narrow: Bool, availableBytes: Int
+        ) -> SharedCodes? {
+            guard let palette = freeze(table) else { return nil }
+            let shared = palette.items.count
+            var exceptions = 0
+            for index in matches.indices where Int(matches[index]) >= shared {
+                matches[index] = UInt16(shared + exceptions)
+                exceptions += 1
+            }
+            guard exceptions < table.count, shared + exceptions <= Self.addressCount else {
+                return nil
+            }
+
+            let stride = narrow ? MemoryLayout<UInt32>.stride : MemoryLayout<UInt64>.stride
+            let localCost = preparedBufferBytes(codes) + 32 + table.count * stride
+            let required = codes.count + exceptions * stride + 2
+            var storage: [UInt8] = []
+            storage.reserveCapacity(required)
+            let cost = preparedBufferBytes(storage)
+            guard cost < localCost, cost < availableBytes else { return nil }
+            // Require enough observed reuse to offset the palette before retaining it in
+            // messages. One-off matches on small texts should not pin a large table.
+            if remainingCost > 0 {
+                remainingCost -= localCost - cost
+                return nil
+            }
+            for code in codes { storage.append(UInt8(matches[Int(code)])) }
+            for index in table.indices where Int(matches[index]) >= shared {
+                if narrow {
+                    Swift.withUnsafeBytes(of: PackedItem(table[index]).bits) {
+                        storage.append(contentsOf: $0)
+                    }
+                } else {
+                    Swift.withUnsafeBytes(of: table[index].key) { storage.append(contentsOf: $0) }
+                }
+            }
+            storage.append(UInt8(exceptions))
+            storage.append(UInt8(stride))
+            return SharedCodes(storage: storage, palette: palette)
         }
     }
 }

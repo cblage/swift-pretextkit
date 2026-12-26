@@ -168,7 +168,7 @@ func prepareAttributed(
     var metrics = VerticalMetrics(builder.metrics)
     var segmentText = builder.text.frozen
     let measurements = segmentText.measurements(
-        widths: builder.widths, kinds: builder.kinds, metrics: &metrics)
+        widths: builder.widths, kinds: builder.kinds, metrics: &metrics, memo: measurer.memo)
     let core = PreparedCore(
         measurements: measurements,
         lineEnds: .attributed(hyphens: builder.hyphenAdvances),
@@ -422,7 +422,7 @@ final class AttributedSegmentMeasurer {
     }
 
     private let source: NSAttributedString
-    private let memo: AttributedMeasurementMemo
+    fileprivate let memo: AttributedMeasurementMemo
     private let makeLine: (CFAttributedString) -> CTLine
     private let makeStyle: (UnsafeRawPointer?, AnyObject?) -> AttributedMeasurementMemo.Style?
     private var currentRun = Run(range: NSRange(), attributes: nil, style: nil)

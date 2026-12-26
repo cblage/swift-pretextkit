@@ -187,10 +187,11 @@ struct SegmentText: Sendable {
     /// Once the tokens are final, their lengths can replace the per-segment ends. Exact
     /// exceptions retain the original independent boundaries and measured values.
     mutating func measurements(
-        widths: [Float], kinds: [SegmentBreakKind], metrics: inout VerticalMetrics
+        widths: [Float], kinds: [SegmentBreakKind], metrics: inout VerticalMetrics,
+        memo: AttributedMeasurementMemo? = nil
     ) -> CompactMeasurements {
         guard exceptions.isEmpty else { return .direct(widths: widths, kinds: kinds) }
-        return .pack(widths: widths, kinds: kinds, ends: &ends, metrics: &metrics)
+        return .pack(widths: widths, kinds: kinds, ends: &ends, metrics: &metrics, memo: memo)
     }
 
     func start(at index: Int, in measurements: CompactMeasurements) -> Int {
@@ -408,9 +409,18 @@ public struct PreparedAttributedText: @unchecked Sendable {
         self.init(core: core, text: text.frozen, metrics: metrics, sourceLength: sourceLength)
     }
 
-    /// Estimated retained storage for this preparation, including requested array projections.
-    /// The caller's attributed string and layout geometry are outside this estimate.
+    // The full palette keeps this estimate valid if every other preparation is released.
+    // Aggregate readers can charge each distinct live palette once, without projecting arrays.
+    var sharedPalette: AnyObject? { storage.core.measurements.palette }
+    var sharedPaletteBytes: Int { storage.core.measurements.palette?.bytes ?? 0 }
+
+    /// Estimated retained storage for this preparation alone, including requested array
+    /// projections. The caller's attributed string and layout geometry are outside this estimate.
     public var estimatedStorageBytes: Int {
+        ownedStorageBytes + sharedPaletteBytes
+    }
+
+    var ownedStorageBytes: Int {
         let projected = projections.withLock { box in
             guard let box else { return 0 }
             return 16 + MemoryLayout<Projections>.stride + box.value.bytes
@@ -607,6 +617,10 @@ extension PreparedAttributedText {
                 core: storage.core.scaled(by: scaleFactor, scaledWidths: cache.widths),
                 text: storage.text, vertical: storage.vertical.scaled(by: scaleFactor))
             cache.bytes += result.measurementBytes
+            // Flattening a shared palette separates the indices from the local exceptions.
+            if storage.core.measurements.palette != nil {
+                cache.bytes += result.core.measurements.sharedBytes
+            }
             if case .direct(let widths, _) = result.core.measurements {
                 if cache.widths != nil { cache.bytes -= preparedBufferBytes(widths) }
                 cache.widths = widths

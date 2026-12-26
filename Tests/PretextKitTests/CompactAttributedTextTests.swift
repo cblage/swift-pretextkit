@@ -615,6 +615,134 @@ final class CompactAttributedTextTests: XCTestCase {
         }
     }
 
+    // MARK: - Cross-message measurements
+
+    func testMessageOrderPreservesSpellingRunBoundariesAndScaledReflow() throws {
+        let forms = ["é", "e\u{301}", "a\u{301}\u{327}", "a\u{327}\u{301}"]
+        let word = String(repeating: "e\u{301}wé", count: 8)
+        let body = String(repeating: "red green gold amber violet indigo ", count: 4)
+        let sources = forms.enumerated().map { index, form in
+            let source = NSMutableAttributedString(
+                attributedString: attributed("office 🦊 \(form) \u{FFFC}\n", size: 16))
+            let odd = !index.isMultiple(of: 2)
+            source.addAttribute(
+                .init("NSKern"), value: odd ? 0.125 : -0.5, range: NSRange(location: 1, length: 3))
+            // A decoration can split the surrogate pair without introducing a text boundary.
+            if odd {
+                source.addAttribute(.init("Mark"), value: 1, range: NSRange(location: 7, length: 1))
+            }
+            source.append(attributed(word + " ", size: odd ? 19 : 21))
+            source.append(attributed(body))
+            return source
+        }
+        func prepare(_ index: Int, _ memo: AttributedMeasurementMemo) -> PreparedAttributedText {
+            let source = sources[index]
+            let width = index.isMultiple(of: 2) ? Float(31).nextDown : Float(31).nextUp
+            return prepareAttributed(
+                source,
+                attachmentMetrics: { _ in
+                    AttachmentMetrics(width: CGFloat(width), ascent: 23, descent: 7)
+                },
+                measurer: AttributedSegmentMeasurer(source: source, memo: memo))
+        }
+        let expected = sources.indices.map { prepare($0, .init(workerByteLimit: 0)) }
+        for order in [Array(sources.indices), Array(sources.indices.reversed())] {
+            let memo = AttributedMeasurementMemo(workerByteLimit: 256 << 20)
+            let messages = order.map { prepare($0, memo) }
+            for (index, message) in zip(order, messages) {
+                let reference = expected[index]
+                XCTAssertNil(reference.sharedPalette)
+                let bytes = message.estimatedStorageBytes
+                let attachment = (sources[index].string as NSString).range(of: "\u{FFFC}").location
+                let anchor = message.cursor(atUTF16: attachment)
+                let width = index.isMultiple(of: 2) ? Float(31).nextDown : Float(31).nextUp
+                guard anchor.segmentIndex < message.segmentCount else {
+                    return XCTFail("Missing attachment at \(attachment)")
+                }
+                XCTAssertEqual(message.width(at: anchor.segmentIndex).bitPattern, width.bitPattern)
+                XCTAssertEqual(message.utf16Offset(of: anchor), attachment)
+                let first = message.scaled(by: 1.3)
+                let twice = first.scaled(by: 1.1)
+                try checkReflow(message, against: reference)
+                try checkReflow(twice, against: reference.scaled(by: 1.3).scaled(by: 1.1))
+                XCTAssertEqual(message.estimatedStorageBytes, bytes)
+                XCTAssertEqual(message.utf16Starts, reference.utf16Starts)
+                XCTAssertEqual(message.utf16Lengths, reference.utf16Lengths)
+                XCTAssertEqual(message.kinds, reference.kinds)
+                XCTAssertEqual(
+                    message.segments.map { Array($0.utf16) },
+                    reference.segments.map { Array($0.utf16) })
+                func scaledBits(_ value: Float) -> UInt32 { ((value * 1.3) * 1.1).bitPattern }
+                XCTAssertEqual(twice.widths.map(\.bitPattern), reference.widths.map(scaledBits))
+                XCTAssertEqual(twice.ascents.map(\.bitPattern), reference.ascents.map(scaledBits))
+                XCTAssertEqual(twice.descents.map(\.bitPattern), reference.descents.map(scaledBits))
+            }
+        }
+    }
+
+    private func checkReflow(
+        _ message: PreparedAttributedText, against reference: PreparedAttributedText
+    ) throws {
+        let bytes = message.estimatedStorageBytes
+        for room: CGFloat in [47, 113, .infinity, 47] {
+            var start = LayoutCursor.start
+            while let expected = layoutNextLine(reference, start: start, maxWidth: room) {
+                let line = try XCTUnwrap(layoutNextLine(message, start: start, maxWidth: room))
+                XCTAssertEqual(line.start, expected.start)
+                XCTAssertEqual(line.end, expected.end)
+                XCTAssertEqual(line.width, expected.width)
+                XCTAssertEqual(line.bounds, expected.bounds)
+                let range = reference.utf16Range(of: expected)
+                XCTAssertEqual(message.utf16Range(of: line), range)
+                let metrics = message.lineMetrics(of: line)
+                let baseline = reference.lineMetrics(of: expected)
+                XCTAssertEqual(metrics.ascent, baseline.ascent)
+                XCTAssertEqual(metrics.descent, baseline.descent)
+                guard range.length > 0 else { return XCTFail("Reference cursor did not advance") }
+                start = expected.end
+            }
+            XCTAssertNil(layoutNextLine(message, start: start, maxWidth: room))
+        }
+        XCTAssertEqual(message.estimatedStorageBytes, bytes)
+    }
+
+    func testSpellingAndRangeExceptionsKeepIndependentMeasurements() {
+        let native = "a\u{301}\u{327}"
+        let reordered = "a\u{327}\u{301}"
+        XCTAssertEqual(native, reordered)
+        XCTAssertNotEqual(Array(native.utf16), Array(reordered.utf16))
+        let memo = AttributedMeasurementMemo(workerByteLimit: 256 << 20)
+        let tail = String(repeating: "x", count: 127)
+        let count = tail.utf16.count + 1
+        let widths = Array(repeating: Float(12), count: count)
+        let kinds = Array(repeating: SegmentBreakKind.text, count: count)
+        for (spelling, gap, exception) in [
+            (native, "", false), (reordered, "", true), (native, " ", true),
+        ] {
+            var builder = SegmentText.Builder(source: native + gap + tail, count: count)
+            let first = NSRange(location: 0, length: native.utf16.count)
+            builder.append(spelling, range: first, breakable: false)
+            let start = NSMaxRange(first) + gap.utf16.count
+            for index in 0..<tail.utf16.count {
+                let range = NSRange(location: start + index, length: 1)
+                builder.append("x", range: range, breakable: false)
+            }
+            var text = builder.frozen
+            var metrics = VerticalMetrics.uniform((15, 3))
+            let items = text.measurements(
+                widths: widths, kinds: kinds, metrics: &metrics, memo: memo)
+            if case .direct = items {
+                XCTAssertTrue(exception)
+            } else {
+                XCTAssertFalse(exception)
+            }
+            XCTAssertEqual(Array(text.string(at: 0, in: items).utf16), Array(spelling.utf16))
+            XCTAssertEqual(text.start(at: 1, in: items), start)
+            XCTAssertEqual(text.length(at: 1, in: items), 1)
+            XCTAssertEqual(items.map { $0.width.bitPattern }, widths.map(\.bitPattern))
+        }
+    }
+
     // MARK: - Lossless measurement encodings
 
     func testPackedItemPreservesEveryFieldAndRejectsOverlappingBits() {
@@ -732,6 +860,126 @@ final class CompactAttributedTextTests: XCTestCase {
             check(kinds, prefix + [[n - 1, n, n]])
             kinds[n - 1] = .hardBreak
             check(kinds, prefix + [[n - 1, n - 1, n]])
+        }
+    }
+
+    func testSharedPaletteWithUnalignedPrivateRowsKeepsMessageLocalMetrics() async {
+        typealias Item = CompactMeasurements.Item
+        typealias Message = (table: CompactMeasurements, ends: TextEnds, metrics: VerticalMetrics)
+        struct Read: Equatable, Sendable {
+            let keys: [UInt64]
+            let boundaries: [Int]
+            let ascents: [UInt32]
+            let descents: [UInt32]
+
+            init(_ message: Message, scale: Float) {
+                let table =
+                    scale == 1
+                    ? message.table : message.table.scaled(by: scale, scaledWidths: nil)
+                let metrics = scale == 1 ? message.metrics : message.metrics.scaled(by: scale)
+                keys = table.map(\.key)
+                boundaries = (0...table.count).map { table.boundary($0, ends: message.ends) }
+                let pairs = table.indices.map { metrics.pair(at: $0, in: table) }
+                ascents = pairs.map { $0.ascent.bitPattern }
+                descents = pairs.map { $0.descent.bitPattern }
+            }
+        }
+
+        func pack(_ rows: [Item], bias: Float, memo: AttributedMeasurementMemo?) -> Message {
+            let total = rows.reduce(0) { $0 + Int($1.units) }
+            var builder = TextEnds.Builder(count: rows.count, maximum: total)
+            for row in rows { builder.append(builder.last + Int(row.units)) }
+            var ends = builder.frozen
+            let pairs: [VerticalMetrics.Pair] = (0...4).map {
+                (bias + Float($0), bias / 4 + Float($0) / 2)
+            }
+            var metrics = VerticalMetrics.indexed(pairs, rows.map(\.metric))
+            let table = CompactMeasurements.pack(
+                widths: rows.map(\.width), kinds: rows.map(\.kind), ends: &ends,
+                metrics: &metrics, memo: memo)
+            return (table, ends, metrics)
+        }
+
+        var vocabulary: [Item] = []
+        for index in 0..<16 {
+            let width: Float = Float(8 + index)
+            let units: UInt16 = UInt16(1 + index % 7)
+            let metric: UInt8 = UInt8(index % 4)
+            vocabulary.append(Item(width: width, units: units, kind: .text, metric: metric))
+        }
+        // Eight cycles and three more tokens leave the private tail unaligned at both strides.
+        func paragraph(_ shift: Int) -> [Item] {
+            let count: Int = 8 * vocabulary.count + 3
+            var rows: [Item] = []
+            for index in 0..<count {
+                let slot: Int = (index + shift) % vocabulary.count
+                rows.append(vocabulary[slot])
+            }
+            return rows
+        }
+        let memo = AttributedMeasurementMemo(workerByteLimit: 256 << 20)
+        for shift in vocabulary.indices {
+            _ = pack(paragraph(shift), bias: 10, memo: memo)
+        }
+        let privateIndices = [7, 8, 15, 16, 129, 130]
+        var messages: [(shared: Message, local: Message)] = []
+        for stride in [4, 8] {
+            let narrow = stride == 4
+            let exceptions = [
+                Item(
+                    width: narrow ? 31 : Float(31).nextDown, units: narrow ? 31 : 32,
+                    kind: .glue, metric: narrow ? 3 : 4),
+                Item(
+                    width: narrow ? 31.5 : Float(31).nextUp, units: narrow ? 5 : 257,
+                    kind: .text, metric: 2),
+            ]
+            var rows = paragraph(stride)
+            for (slot, index) in privateIndices.enumerated() {
+                rows[index] = exceptions[slot % exceptions.count]
+            }
+            let bias = Float(stride * 4)
+            let shared = pack(rows, bias: bias, memo: memo)
+            let local = pack(rows, bias: bias, memo: nil)
+            guard case .shared(let codes) = shared.table else {
+                return XCTFail("Missing shared palette for \(stride)-byte private rows")
+            }
+            XCTAssertNil(local.table.palette)
+            XCTAssertEqual(codes.count, rows.count)
+            XCTAssertEqual(codes.exceptionCount, exceptions.count)
+            XCTAssertEqual(codes.storage.count, rows.count + exceptions.count * stride + 2)
+            XCTAssertEqual(codes.storage.last, UInt8(stride))
+            codes.storage.withUnsafeBytes { bytes in
+                guard let base = bytes.baseAddress else { return XCTFail("Missing row data") }
+                XCTAssertFalse((Int(bitPattern: base) + codes.count).isMultiple(of: stride))
+            }
+            let privateSlots = rows.indices.filter {
+                Int(codes.storage[$0]) >= codes.palette.items.count
+            }
+            XCTAssertEqual(privateSlots, privateIndices)
+            var offset = 0
+            for (index, row) in rows.enumerated() {
+                let item = shared.table[index]
+                XCTAssertEqual(item.width.bitPattern, row.width.bitPattern)
+                XCTAssertEqual(item.metric, row.metric)
+                XCTAssertEqual(item.kind, row.kind)
+                let pair = shared.metrics.pair(at: index, in: shared.table)
+                XCTAssertEqual(pair.ascent, bias + Float(row.metric))
+                XCTAssertEqual(pair.descent, bias / 4 + Float(row.metric) / 2)
+                offset += Int(row.units)
+                XCTAssertEqual(shared.table.boundary(index + 1, ends: shared.ends), offset)
+            }
+            messages.append((shared, local))
+        }
+        XCTAssertTrue(messages[0].shared.table.palette === messages[1].shared.table.palette)
+        await withTaskGroup(of: (Int, Float, Read).self) { group in
+            for (index, message) in messages.enumerated() {
+                for scale: Float in [1, 1.3] {
+                    group.addTask { (index, scale, Read(message.shared, scale: scale)) }
+                }
+            }
+            for await (index, scale, actual) in group {
+                XCTAssertEqual(actual, Read(messages[index].local, scale: scale))
+            }
         }
     }
 }
