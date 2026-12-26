@@ -51,13 +51,9 @@ enum LineEndAdvances: Sendable {
 /// Internal storage shared by both `PreparedText` and `PreparedTextWithSegments`.
 /// Contains all cached segment widths and metadata needed for arithmetic reflow.
 struct PreparedCore: @unchecked Sendable {
-    /// Per-segment measured widths.
-    let widths: [Float]
-
+    /// Direct or indexed widths and break kinds in the same segment space.
+    let measurements: CompactMeasurements
     let lineEnds: LineEndAdvances
-
-    /// Break classification for each segment.
-    let kinds: [SegmentBreakKind]
 
     /// True if all segments are text, space, or zero-width-break —
     /// enables a stripped-down fast-path line walker.
@@ -76,23 +72,32 @@ struct PreparedCore: @unchecked Sendable {
 
     /// Hard-break chunk boundaries. Normal text has one chunk covering everything.
     /// Pre-wrap text with `\n` characters splits into multiple chunks.
-    let chunks: [PreparedLineChunk]
+    let chunks: PreparedLineChunks
 
-    func fitAdvance(at index: Int) -> Float {
+    @inline(__always)
+    func fitAdvance(at index: Int, item: CompactMeasurements.Item) -> Float {
         switch lineEnds {
         case .supplied(let fit, _): return fit[index]
         case .attributed(let hyphens, let zero):
-            switch kinds[index] {
-            case .text, .glue: return widths[index]
+            switch item.kind {
+            case .text, .glue: return item.width
             case .softHyphen: return hyphens[index] ?? discretionaryHyphenWidth
             case .space, .preservedSpace, .tab, .hardBreak, .zeroWidthBreak: return zero
             }
         }
     }
 
-    func paintAdvance(at index: Int) -> Float {
+    func fitAdvance(at index: Int) -> Float {
+        fitAdvance(at: index, item: measurements[index])
+    }
+
+    func paintAdvance(at index: Int, item: CompactMeasurements.Item) -> Float {
         if case .supplied(_, let paint) = lineEnds { return paint[index] }
-        return fitAdvance(at: index)
+        return fitAdvance(at: index, item: item)
+    }
+
+    func paintAdvance(at index: Int) -> Float {
+        paintAdvance(at: index, item: measurements[index])
     }
 
     /// An indexed view shares the supplied array or derives each attributed advance on demand.
@@ -105,7 +110,7 @@ struct PreparedCore: @unchecked Sendable {
         var endIndex: Int {
             switch self {
             case .supplied(let values): return values.count
-            case .attributed(let core): return core.kinds.count
+            case .attributed(let core): return core.measurements.count
             }
         }
 
@@ -128,7 +133,7 @@ struct PreparedCore: @unchecked Sendable {
     }
 
     var measurementBytes: Int {
-        preparedBufferBytes(widths) + lineEnds.bufferBytes + breakableWidths.bufferBytes
+        measurements.valueBytes + lineEnds.bufferBytes + breakableWidths.bufferBytes
     }
 
     /// The same core at another size: every width and advance multiplied by
@@ -136,9 +141,8 @@ struct PreparedCore: @unchecked Sendable {
     /// uniformly. Kinds, chunks, and the fast-path flag are unchanged.
     func scaled(by factor: Float, scaledWidths: [Float]? = nil) -> PreparedCore {
         PreparedCore(
-            widths: scaledWidths ?? widths.map { $0 * factor },
+            measurements: measurements.scaled(by: factor, scaledWidths: scaledWidths),
             lineEnds: lineEnds.scaled(by: factor),
-            kinds: kinds,
             simpleLineWalkFastPath: simpleLineWalkFastPath,
             breakableWidths: breakableWidths.scaled(by: factor),
             discretionaryHyphenWidth: discretionaryHyphenWidth * factor,
@@ -156,11 +160,11 @@ extension PreparedCore {
         tabStopAdvance: Float, chunks: [PreparedLineChunk]
     ) {
         self.init(
-            widths: widths,
+            measurements: .direct(widths: widths, kinds: kinds),
             lineEnds: .supplied(fit: lineEndFitAdvances, paint: lineEndPaintAdvances),
-            kinds: kinds, simpleLineWalkFastPath: simpleLineWalkFastPath,
+            simpleLineWalkFastPath: simpleLineWalkFastPath,
             breakableWidths: breakableWidths, discretionaryHyphenWidth: discretionaryHyphenWidth,
-            tabStopAdvance: tabStopAdvance, chunks: chunks)
+            tabStopAdvance: tabStopAdvance, chunks: .supplied(chunks))
     }
 
     /// The plain-text builder supplies a dense array, including unbreakable positions.
@@ -248,6 +252,72 @@ enum BreakableWidths: RandomAccessCollection, Sendable {
     }
 }
 
+/// Each attributed chunk starts at the preceding consumed end. All but the last consume a
+/// hard break, and the final flag distinguishes a trailing hard break from ordinary text.
+enum PreparedLineChunks: RandomAccessCollection, Sendable {
+    case supplied([PreparedLineChunk])
+    case single(Int, Bool)
+    case multiple(TextEnds, Bool)
+
+    init(attributed kinds: [SegmentBreakKind]) {
+        let count = kinds.count
+        guard count > 0 else {
+            self = .supplied([])
+            return
+        }
+        let trailingBreak = kinds.last == .hardBreak
+        guard let first = kinds.firstIndex(of: .hardBreak), first + 1 < count else {
+            self = .single(count, trailingBreak)
+            return
+        }
+        var ends = TextEnds.Builder(count: 0, maximum: count)
+        for index in first..<count where kinds[index] == .hardBreak {
+            ends.append(index + 1)
+        }
+        if !trailingBreak { ends.append(count) }
+        self = .multiple(ends.frozen, trailingBreak)
+    }
+
+    var startIndex: Int { 0 }
+
+    var endIndex: Int {
+        switch self {
+        case .supplied(let chunks): return chunks.count
+        case .single: return 1
+        case .multiple(let ends, _): return ends.count
+        }
+    }
+
+    subscript(index: Int) -> PreparedLineChunk {
+        let start: Int
+        let consumed: Int
+        let hardBreak: Bool
+        switch self {
+        case .supplied(let chunks): return chunks[index]
+        case .single(let count, let trailingBreak):
+            precondition(index == 0)
+            start = 0
+            consumed = count
+            hardBreak = trailingBreak
+        case .multiple(let ends, let trailingBreak):
+            start = ends.boundary(index)
+            consumed = ends.boundary(index + 1)
+            hardBreak = index + 1 < ends.count || trailingBreak
+        }
+        return PreparedLineChunk(
+            startSegmentIndex: start, endSegmentIndex: hardBreak ? consumed - 1 : consumed,
+            consumedEndSegmentIndex: consumed)
+    }
+
+    var bufferBytes: Int {
+        switch self {
+        case .supplied(let chunks): return preparedBufferBytes(chunks)
+        case .single: return 0
+        case .multiple(let ends, _): return ends.bufferBytes
+        }
+    }
+}
+
 /// A contiguous region between hard breaks.
 struct PreparedLineChunk: Sendable {
     let startSegmentIndex: Int
@@ -278,8 +348,14 @@ public struct PreparedTextWithSegments: @unchecked Sendable {
     public let segments: [String]
 
     /// The break kind of each segment.
-    public var kinds: [SegmentBreakKind] { core.kinds }
+    public var kinds: [SegmentBreakKind] {
+        if case .direct(_, let kinds) = core.measurements { return kinds }
+        return core.measurements.map(\.kind)
+    }
 
     /// The measured width of each segment.
-    public var widths: [Float] { core.widths }
+    public var widths: [Float] {
+        if case .direct(let widths, _) = core.measurements { return widths }
+        return core.measurements.map(\.width)
+    }
 }

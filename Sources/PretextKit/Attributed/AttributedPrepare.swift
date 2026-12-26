@@ -81,7 +81,7 @@ func prepareAttributed(
     )
     let measurer = makeMeasurer()
     var builder = AttributedSegmentBuilder(
-        text: SegmentText(source: source, count: segmentation.count))
+        text: SegmentText.Builder(source: source, count: segmentation.count))
     builder.reserveCapacity(segmentation.count)
 
     let spaceWidth = measurer.measure(" ", fontAt: 0).width
@@ -165,20 +165,23 @@ func prepareAttributed(
         }
     }
 
+    var metrics = VerticalMetrics(builder.metrics)
+    var segmentText = builder.text.frozen
+    let measurements = segmentText.measurements(
+        widths: builder.widths, kinds: builder.kinds, metrics: &metrics)
     let core = PreparedCore(
-        widths: builder.widths,
+        measurements: measurements,
         lineEnds: .attributed(hyphens: builder.hyphenAdvances),
-        kinds: builder.kinds,
         simpleLineWalkFastPath: builder.simpleLineWalkFastPath,
         breakableWidths: BreakableWidths(count: builder.kinds.count, rows: builder.breakableWidths),
         discretionaryHyphenWidth: hyphenWidth,
         tabStopAdvance: tabStopAdvance,
-        chunks: chunksSplitAtHardBreaks(builder.kinds)
+        chunks: PreparedLineChunks(attributed: builder.kinds)
     )
     return PreparedAttributedText(
         core: core,
-        text: builder.text,
-        metrics: VerticalMetrics(builder.metrics),
+        text: segmentText,
+        metrics: metrics,
         sourceLength: length
     )
 }
@@ -300,28 +303,6 @@ private func normalizeForAttributed(_ seg: MergedSegmentation) -> MergedSegmenta
     return MergedSegmentation(texts: texts, isWordLike: wordLikes, kinds: kinds, starts: starts)
 }
 
-/// Chunk boundaries at hard breaks, over the final segment list.
-private func chunksSplitAtHardBreaks(_ kinds: [SegmentBreakKind]) -> [PreparedLineChunk] {
-    var chunks: [PreparedLineChunk] = []
-    var chunkStart = 0
-    for i in 0..<kinds.count where kinds[i] == .hardBreak {
-        chunks.append(PreparedLineChunk(
-            startSegmentIndex: chunkStart,
-            endSegmentIndex: i,
-            consumedEndSegmentIndex: i + 1
-        ))
-        chunkStart = i + 1
-    }
-    if chunkStart < kinds.count {
-        chunks.append(PreparedLineChunk(
-            startSegmentIndex: chunkStart,
-            endSegmentIndex: kinds.count,
-            consumedEndSegmentIndex: kinds.count
-        ))
-    }
-    return chunks
-}
-
 // MARK: - CJK Grapheme Splitting
 
 /// Each CJK grapheme becomes its own segment, kinsoku characters sticking to
@@ -388,7 +369,7 @@ private struct AttributedSegmentBuilder {
     var hyphenAdvances: [Int: Float] = [:]
     var kinds: [SegmentBreakKind] = []
     var breakableWidths: [Int: ContiguousArray<Float>] = [:]
-    var text: SegmentText
+    var text: SegmentText.Builder
     var metrics: [VerticalMetrics.Pair] = []
     var simpleLineWalkFastPath = true
 

@@ -1,8 +1,9 @@
 import CoreGraphics
 import CoreText
 import Foundation
-import PretextKit
 import XCTest
+
+@testable import PretextKit
 
 final class CompactAttributedTextTests: XCTestCase {
     private typealias Metrics = (width: Float, ascent: Float, descent: Float)
@@ -46,12 +47,14 @@ final class CompactAttributedTextTests: XCTestCase {
         source.mutableString.setString("replacement")
         for scale: Float in [1, 2] {
             let text = scale == 1 ? original : original.scaled(by: CGFloat(scale))
+            let bytes = text.estimatedStorageBytes
             XCTAssertEqual(text.segmentCount, pieces.count)
             guard text.segmentCount == pieces.count else { return }
             var starts: [Int] = []
             var offset = 0
             for (index, piece) in pieces.enumerated() {
                 starts.append(offset)
+                XCTAssertEqual(text.kind(at: index), kinds[index])
                 XCTAssertEqual(text.isWhitespace(at: index), piece.allSatisfy(\.isWhitespace))
                 XCTAssertEqual(text.utf16Offset(of: cursor(index)), offset)
                 for unit in 0..<piece.utf16.count {
@@ -70,6 +73,7 @@ final class CompactAttributedTextTests: XCTestCase {
             let empty = try XCTUnwrap(layoutNextLine(text, start: tabs.end, maxWidth: .infinity))
             XCTAssertEqual(text.utf16Range(of: empty), NSRange(location: 7, length: 1))
             XCTAssertEqual(empty.width, 0)
+            XCTAssertEqual(text.estimatedStorageBytes, bytes)
             XCTAssertEqual(text.kinds, kinds)
             XCTAssertEqual(text.utf16Starts, starts)
             XCTAssertEqual(text.utf16Lengths, pieces.map { $0.utf16.count })
@@ -250,8 +254,12 @@ final class CompactAttributedTextTests: XCTestCase {
         let suffix = measure(attributed("phen")).width
         for scale: Float in [1, 1.3] {
             let text = original.scaled(by: CGFloat(scale))
+            let bytes = text.estimatedStorageBytes
             let fit = prefix * scale + hyphen * scale
             let line = try XCTUnwrap(layoutNextLine(text, start: .start, maxWidth: CGFloat(fit)))
+            guard text.segmentCount == 3 else { return XCTFail("Expected three hyphenated pieces") }
+            XCTAssertEqual(text.kind(at: 1), .softHyphen)
+            XCTAssertEqual(text.estimatedStorageBytes, bytes)
             XCTAssertEqual(text.kinds, [.text, .softHyphen, .text])
             XCTAssertEqual(text.widths, [prefix * scale, 0, suffix * scale])
             XCTAssertEqual(line.end, cursor(2))
@@ -269,6 +277,7 @@ final class CompactAttributedTextTests: XCTestCase {
         let widths = word.map { measure(attributed(String($0))).width }
         for scale: Float in [1, 0.75, 1.3] {
             let text = original.scaled(by: CGFloat(scale))
+            let bytes = text.estimatedStorageBytes
             var start = cursor(2)
             var offset = 2
             for (index, character) in word.enumerated() {
@@ -287,6 +296,96 @@ final class CompactAttributedTextTests: XCTestCase {
             }
             XCTAssertEqual(text.sourceLength, offset)
             XCTAssertNil(layoutNextLine(text, start: start, maxWidth: 1))
+            XCTAssertEqual(text.estimatedStorageBytes, bytes)
+        }
+    }
+
+    func testMixedMeasurementsStayExactThroughReflowAndLazyProjection() throws {
+        let object = attributed("\u{FFFC}")
+        // Spaces keep the decomposed letter in its own word between the attachment runs.
+        let separator = attributed(" ", size: 12.25)
+        var runs = [
+            15: attributed("𠀀", size: 23.5),
+            30: separator, 31: attributed("e\u{301}", size: 12.25), 32: separator,
+            127: attributed("🦊", size: 21), 255: attributed("é", size: 16.75),
+        ]
+        let unusual: [Int: Float] = [
+            0: -Float.zero, 1: Float.zero, 16: Float(12.5).nextDown, 17: Float(12.5).nextUp,
+            63: Float(65_536).nextUp, 128: Float(0.125).nextDown, 256: Float(1) / 3,
+        ]
+        typealias Piece = (start: Int, spelling: String, kind: SegmentBreakKind, metrics: Metrics)
+        // Repeat one width, cycle through more than 256 widths, then use a gap larger than UInt16.
+        for (count, period, gap) in [(300, 1, 257), (1024, 263, 257), (300, 300, 65_537)] {
+            runs[64] = attributed(String(repeating: " ", count: gap), size: 14.5)
+            let source = NSMutableAttributedString(string: "")
+            var attachments: [Int: AttachmentMetrics] = [:]
+            var expected: [Piece] = []
+            for index in 0..<count {
+                let offset = source.length
+                if let run = runs[index] {
+                    let kind: SegmentBreakKind =
+                        [30, 32, 64].contains(index) ? .preservedSpace : .text
+                    expected.append((offset, run.string, kind, measure(run)))
+                    source.append(run)
+                } else {
+                    let width = unusual[index] ?? Float(index % period + 1).nextUp
+                    let metrics: Metrics = (width, Float(19).nextDown, Float(3).nextUp)
+                    attachments[offset] = AttachmentMetrics(
+                        width: CGFloat(width), ascent: CGFloat(metrics.ascent),
+                        descent: CGFloat(metrics.descent))
+                    expected.append((offset, object.string, .text, metrics))
+                    source.append(object)
+                }
+            }
+            let original = prepareAttributed(source) { attachments[$0] }
+            for scale: Float in [1, 1.3] {
+                let text = scale == 1 ? original : original.scaled(by: CGFloat(scale))
+                let bytes = text.estimatedStorageBytes
+                XCTAssertEqual(text.segmentCount, expected.count, "period \(period), gap \(gap)")
+                guard text.segmentCount == expected.count else { return }
+                let widths = expected.map { ($0.metrics.width * scale).bitPattern }
+                let ascents = expected.map { ($0.metrics.ascent * scale).bitPattern }
+                let descents = expected.map { ($0.metrics.descent * scale).bitPattern }
+                for index in expected.indices.reversed() {
+                    let piece = expected[index]
+                    XCTAssertEqual(text.kind(at: index), piece.kind)
+                    XCTAssertEqual(text.isWhitespace(at: index), piece.kind == .preservedSpace)
+                    XCTAssertEqual(text.width(at: index).bitPattern, widths[index])
+                    let pair = text.metrics(at: index)
+                    XCTAssertEqual(pair.ascent.bitPattern, ascents[index])
+                    XCTAssertEqual(pair.descent.bitPattern, descents[index])
+                    XCTAssertEqual(text.utf16Offset(of: cursor(index)), piece.start)
+                    XCTAssertEqual(text.cursor(atUTF16: piece.start), cursor(index))
+                }
+                let full = try XCTUnwrap(layoutNextLine(text, start: .start, maxWidth: .infinity))
+                let sum = expected.reduce(Float.zero) { $0 + $1.metrics.width * scale }
+                XCTAssertEqual(full.width, CGFloat(sum))
+                XCTAssertEqual(full.end, cursor(expected.count))
+                let metrics = text.lineMetrics(of: full)
+                XCTAssertEqual(
+                    Float(metrics.ascent), expected.map { $0.metrics.ascent * scale }.max())
+                XCTAssertEqual(
+                    Float(metrics.descent), expected.map { $0.metrics.descent * scale }.max())
+                let large = try XCTUnwrap(layoutNextLine(text, start: cursor(63), maxWidth: 1))
+                XCTAssertEqual(large.end, cursor(64))
+                XCTAssertEqual(Float(large.width).bitPattern, widths[63])
+                XCTAssertEqual(large.bounds.refused.bitPattern, widths[63])
+                let range = NSRange(location: expected[63].start, length: 1)
+                XCTAssertEqual(text.utf16Range(of: large), range)
+                XCTAssertEqual(text.estimatedStorageBytes, bytes)
+                XCTAssertEqual(text.kinds, expected.map { $0.kind })
+                XCTAssertEqual(text.widths.map(\.bitPattern), widths)
+                XCTAssertEqual(text.ascents.map(\.bitPattern), ascents)
+                XCTAssertEqual(text.descents.map(\.bitPattern), descents)
+                XCTAssertEqual(text.utf16Starts, expected.map { $0.start })
+                XCTAssertEqual(text.utf16Lengths, expected.map { $0.spelling.utf16.count })
+                let projected = text.estimatedStorageBytes
+                let stride = 2 * MemoryLayout<Int>.stride + 2 * MemoryLayout<Float>.stride
+                XCTAssertGreaterThanOrEqual(projected - bytes, expected.count * stride)
+                XCTAssertEqual(text.kinds, expected.map { $0.kind })
+                XCTAssertEqual(text.widths.map(\.bitPattern), widths)
+                XCTAssertEqual(text.estimatedStorageBytes, projected)
+            }
         }
     }
 
@@ -336,6 +435,112 @@ final class CompactAttributedTextTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(
             long.estimatedStorageBytes, word.utf8.count + word.count * MemoryLayout<Float>.stride)
         XCTAssertLessThan(long.estimatedStorageBytes, external.utf8.count)
+    }
+
+    func testConcurrentResizeKeepsExactLinesAndResidentStorage() async {
+        let row = "\u{FFFC} \u{FFFC}\t\u{FFFC}\n"
+        let rowCount = 64
+        let source = attributed(String(repeating: row, count: rowCount))
+        let widths = [Float(235.25).nextUp, Float(225.625).nextUp, Float(71.1).nextDown]
+        let original = prepareAttributed(source) { offset in
+            let width = widths[(offset % 6) / 2]
+            return AttachmentMetrics(width: CGFloat(width), ascent: 35, descent: 12)
+        }
+        let scale: Float = 1.3
+        let text = original.scaled(by: CGFloat(scale))
+        let bytes = text.estimatedStorageBytes
+        XCTAssertEqual(text.segmentCount, source.length)
+        guard text.segmentCount == source.length else { return }
+        let stop: Float = 640
+        let a = widths[0] * scale
+        let b = widths[1] * scale
+        let c = widths[2] * scale
+        let space = measure(attributed(" ")).width * scale
+        let prefix = a + space
+        let pair = prefix + b
+        let full = stop + c
+        // The space and tab fit with zero advance but paint through the space and tab stop.
+        typealias Line = (end: Int, paint: Float, fitted: Float, refused: Float)
+        let tail: Line = (6, c, -.infinity, .infinity)
+        let narrow: [Line] = [(2, prefix, a, pair), (4, stop, b, full), tail]
+        let middle: [Line] = [(4, stop, pair, full), tail]
+        let wide: [Line] = [(6, full, full, .infinity)]
+        // Adjacent Float widths straddle each fit after the walk's 0.005 point allowance.
+        let lower = pair - 0.005
+        let upper = full - 0.005
+        let steps: [Float] = [
+            760, 610, lower.nextDown, lower, lower.nextUp, upper.nextDown, upper, upper.nextUp,
+        ]
+        let sweep = stride(from: 560, through: 780, by: 5).map { Float($0) }
+        let forward = steps + sweep
+        let rooms = forward + forward.reversed()
+        let rows = [0, 5, 21, rowCount - 1]
+        await withTaskGroup(of: (Int, [[LayoutLineRange]]).self) { group in
+            for index in rows {
+                let start = cursor(index * 6)
+                group.addTask {
+                    let walks = rooms.indices.map { step -> [LayoutLineRange] in
+                        let room = rooms[(step + index) % rooms.count]
+                        var lines: [LayoutLineRange] = []
+                        var position = start
+                        while position.segmentIndex < start.segmentIndex + 6,
+                            let line = layoutNextLine(
+                                text, start: position, maxWidth: CGFloat(room),
+                                tabStopAdvance: CGFloat(stop))
+                        {
+                            lines.append(line)
+                            guard line.end.segmentIndex > position.segmentIndex else { break }
+                            position = line.end
+                        }
+                        return lines
+                    }
+                    return (index, walks)
+                }
+            }
+            var seen: Set<Int> = []
+            for await (index, walks) in group {
+                seen.insert(index)
+                let base = index * 6
+                var previous: LayoutLineRange?
+                for (step, lines) in walks.enumerated() {
+                    let room = rooms[(step + index) % rooms.count]
+                    let expected = room < lower ? narrow : (room < upper ? middle : wide)
+                    XCTAssertEqual(lines.count, expected.count, "width \(room)")
+                    if let previous {
+                        XCTAssertEqual(
+                            previous.holds(atMaxWidth: CGFloat(room)),
+                            previous.end == cursor(base + expected[0].end))
+                    }
+                    previous = lines.first
+                    var offset = base
+                    for (line, reference) in zip(lines, expected) {
+                        let end = base + reference.end
+                        XCTAssertEqual(line.start, cursor(offset))
+                        XCTAssertEqual(line.end, cursor(end))
+                        XCTAssertEqual(line.width, CGFloat(reference.paint))
+                        XCTAssertEqual(line.bounds.fitted, reference.fitted)
+                        XCTAssertEqual(line.bounds.refused, reference.refused)
+                        let range = NSRange(location: offset, length: end - offset)
+                        XCTAssertEqual(text.utf16Range(of: line), range)
+                        let metrics = text.lineMetrics(of: line)
+                        XCTAssertEqual(metrics.ascent, CGFloat(35 * scale))
+                        XCTAssertEqual(metrics.descent, CGFloat(12 * scale))
+                        offset = end
+                    }
+                }
+                XCTAssertEqual(text.estimatedStorageBytes, bytes)
+            }
+            XCTAssertEqual(seen, Set(rows))
+        }
+        let kinds: [SegmentBreakKind] = [.text, .preservedSpace, .text, .tab, .text, .hardBreak]
+        XCTAssertEqual(text.kinds, Array(repeating: kinds, count: rowCount).flatMap { $0 })
+        let withKinds = text.estimatedStorageBytes
+        XCTAssertGreaterThanOrEqual(
+            withKinds - bytes, source.length * MemoryLayout<SegmentBreakKind>.stride)
+        let advances: [Float] = [a, space, b, 0, c, 0]
+        XCTAssertEqual(text.widths, Array(repeating: advances, count: rowCount).flatMap { $0 })
+        XCTAssertGreaterThanOrEqual(
+            text.estimatedStorageBytes - withKinds, source.length * MemoryLayout<Float>.stride)
     }
 
     func testConcurrentFirstReadsAndIndependentPreparations() async {
@@ -407,6 +612,126 @@ final class CompactAttributedTextTests: XCTestCase {
                 XCTAssertEqual(read.whitespace, [false, true, false, false])
             }
             XCTAssertEqual(seen, Set(1...readers))
+        }
+    }
+
+    // MARK: - Lossless measurement encodings
+
+    func testPackedItemPreservesEveryFieldAndRejectsOverlappingBits() {
+        typealias Item = CompactMeasurements.Item
+        typealias Packed = CompactMeasurements.PackedItem
+        XCTAssertEqual(MemoryLayout<Packed>.stride, 4)
+        let kinds: [SegmentBreakKind] = [
+            .text, .space, .preservedSpace, .tab, .glue, .zeroWidthBreak, .softHyphen, .hardBreak,
+        ]
+        let samples: [(UInt32, UInt16)] = [
+            (0, 0), (0x20, 1), (0x4000_0000, 16), (0x43FF_FFE0, 31),
+        ]
+        for kind in kinds {
+            for metric in UInt8(0)...3 {
+                for (bits, units) in samples {
+                    let item = Item(
+                        width: Float(bitPattern: bits), units: units, kind: kind, metric: metric)
+                    XCTAssertTrue(Packed.fits(item))
+                    let packed = Packed(item)
+                    let decoded = packed.unpacked()
+                    XCTAssertEqual(packed.units, units)
+                    XCTAssertEqual(decoded.units, units)
+                    XCTAssertEqual(decoded.width.bitPattern, bits)
+                    XCTAssertEqual(decoded.kind, kind)
+                    XCTAssertEqual(decoded.metric, metric)
+                }
+            }
+        }
+        for bit in 0..<32 {
+            let width = Float(bitPattern: 1 << bit)
+            let item = Item(width: width, units: 1, kind: .text, metric: 0)
+            XCTAssertEqual(Packed.fits(item), (5...25).contains(bit) || bit == 30, "bit \(bit)")
+        }
+        let refused: [(UInt16, UInt8)] = [(32, 0), (255, 1), (256, 3), (.max, 0), (1, 4), (1, .max)]
+        for (units, metric) in refused {
+            XCTAssertFalse(Packed.fits(Item(width: 2, units: units, kind: .text, metric: metric)))
+        }
+    }
+
+    func testMeasurementTablesWidenWithoutChangingWidthsOrBoundaries() {
+        let unusual: [Float] = [
+            0, -Float.zero, Float(12.5).nextUp, 512, .infinity, Float(bitPattern: 0x7FC0_1234),
+        ]
+        for width in unusual.dropFirst() {
+            let item = CompactMeasurements.Item(width: width, units: 1, kind: .text, metric: 0)
+            XCTAssertFalse(CompactMeasurements.PackedItem.fits(item))
+        }
+        let count = 1024
+        for (entries, units, special) in [
+            (256, 31, false), (257, 31, false), (256, 31, true), (257, 32, false),
+            (257, 65_536, false),
+        ] {
+            var values = (0..<entries).map { Float($0 + 2) }
+            if special { values.replaceSubrange(unusual.indices, with: unusual) }
+            let widths = (0..<count).map { values[$0 % entries] }
+            var builder = TextEnds.Builder(count: count, maximum: count * units)
+            for i in 1...count { builder.append(i * units) }
+            var ends = builder.frozen
+            var metrics = VerticalMetrics.uniform((0, 0))
+            let table = CompactMeasurements.pack(
+                widths: widths, kinds: Array(repeating: .text, count: count),
+                ends: &ends, metrics: &metrics)
+            switch (entries, units, special, table) {
+            case (256, 31, false, .packedBytes), (257, 31, false, .packedWords),
+                (256, 31, true, .bytes), (257, 32, false, .words), (257, 65_536, false, .direct):
+                break
+            default:
+                XCTFail("Wrong table for \(entries) entries, \(units) units, special \(special)")
+            }
+            XCTAssertEqual(table.map { $0.width.bitPattern }, widths.map(\.bitPattern))
+            for i in [0, 7, 8, 255, 256, count - 1] {
+                XCTAssertEqual(table.boundary(i, ends: ends), i * units)
+                XCTAssertEqual(table.length(at: i, ends: ends), units)
+            }
+            XCTAssertEqual(table.boundary(count, ends: ends), count * units)
+        }
+    }
+
+    func testTextEndsSelectTheSmallestExactWidth() {
+        let limit = Int(UInt32.max)
+        for (maximum, bytes) in [
+            (255, 1), (256, 2), (65_535, 2), (65_536, 4), (limit, 4), (limit + 1, 8),
+        ] {
+            var builder = TextEnds.Builder(count: 2, maximum: maximum)
+            builder.append(maximum - 1)
+            builder.append(maximum)
+            let ends = builder.frozen
+            switch (bytes, ends) {
+            case (1, .bytes), (2, .short), (4, .medium), (8, .wide): break
+            default: XCTFail("Unexpected end storage at \(maximum)")
+            }
+            XCTAssertEqual((0...ends.count).map { ends.boundary($0) }, [0, maximum - 1, maximum])
+        }
+    }
+
+    func testAttributedChunksKeepEmptyLinesAndConsumeEachHardBreakOnce() {
+        func check(_ kinds: [SegmentBreakKind], _ expected: [[Int]], line: UInt = #line) {
+            let chunks = PreparedLineChunks(attributed: kinds)
+            let actual = chunks.map {
+                [$0.startSegmentIndex, $0.endSegmentIndex, $0.consumedEndSegmentIndex]
+            }
+            XCTAssertEqual(actual, expected, line: line)
+            if expected.count == 1 { XCTAssertEqual(chunks.bufferBytes, 0, line: line) }
+        }
+        check([], [])
+        check([.text, .tab, .text], [[0, 3, 3]])
+        check([.hardBreak], [[0, 0, 1]])
+        check([.text, .hardBreak], [[0, 1, 2]])
+        check([.hardBreak, .hardBreak, .text], [[0, 0, 1], [1, 1, 2], [2, 3, 3]])
+        for n in [255, 256, 65_535, 65_536] {
+            var kinds = Array(repeating: SegmentBreakKind.text, count: n)
+            kinds[n - 3] = .hardBreak
+            kinds[n - 2] = .hardBreak
+            let prefix = [[0, n - 3, n - 2], [n - 2, n - 2, n - 1]]
+            check(kinds, prefix + [[n - 1, n, n]])
+            kinds[n - 1] = .hardBreak
+            check(kinds, prefix + [[n - 1, n - 1, n]])
         }
     }
 }

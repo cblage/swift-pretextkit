@@ -4,45 +4,84 @@ import os
 
 // MARK: - Segment Text
 
-/// Relative UTF-16 ends. Only the buffer matching the source's full range is allocated.
-private struct TextEnds: Sendable {
-    private let maximum: Int
-    private var short: [UInt16] = []
-    private var medium: [UInt32] = []
-    private var wide: [Int] = []
+/// A sequence of ends relative to a single string, word or list of measured segments.
+/// Only preparation holds the builder. The result retains one array of the selected width.
+enum TextEnds: Sendable {
+    case bytes([UInt8])
+    case short([UInt16])
+    case medium([UInt32])
+    case wide([Int])
 
-    init(count: Int, maximum: Int) {
-        self.maximum = maximum
-        if UInt16(exactly: maximum) != nil {
-            short.reserveCapacity(count)
-        } else if UInt32(exactly: maximum) != nil {
-            medium.reserveCapacity(count)
-        } else {
-            wide.reserveCapacity(count)
+    struct Builder {
+        private let maximum: Int
+        private var bytes: [UInt8] = []
+        private var short: [UInt16] = []
+        private var medium: [UInt32] = []
+        private var wide: [Int] = []
+        private(set) var count = 0
+        private(set) var last = 0
+
+        init(count: Int, maximum: Int) {
+            self.maximum = maximum
+            if UInt8(exactly: maximum) != nil {
+                bytes.reserveCapacity(count)
+            } else if UInt16(exactly: maximum) != nil {
+                short.reserveCapacity(count)
+            } else if UInt32(exactly: maximum) != nil {
+                medium.reserveCapacity(count)
+            } else {
+                wide.reserveCapacity(count)
+            }
+        }
+
+        mutating func append(_ end: Int) {
+            if UInt8(exactly: maximum) != nil {
+                bytes.append(UInt8(end))
+            } else if UInt16(exactly: maximum) != nil {
+                short.append(UInt16(end))
+            } else if UInt32(exactly: maximum) != nil {
+                medium.append(UInt32(end))
+            } else {
+                wide.append(end)
+            }
+            count += 1
+            last = end
+        }
+
+        var frozen: TextEnds {
+            if !bytes.isEmpty { return .bytes(bytes) }
+            if !short.isEmpty { return .short(short) }
+            if !medium.isEmpty { return .medium(medium) }
+            return .wide(wide)
         }
     }
 
-    var count: Int { short.count + medium.count + wide.count }
-
-    mutating func append(_ end: Int) {
-        if UInt16(exactly: maximum) != nil {
-            short.append(UInt16(end))
-        } else if UInt32(exactly: maximum) != nil {
-            medium.append(UInt32(end))
-        } else {
-            wide.append(end)
+    var count: Int {
+        switch self {
+        case .bytes(let values): return values.count
+        case .short(let values): return values.count
+        case .medium(let values): return values.count
+        case .wide(let values): return values.count
         }
     }
 
     func boundary(_ index: Int) -> Int {
         if index == 0 { return 0 }
-        if !short.isEmpty { return Int(short[index - 1]) }
-        if !medium.isEmpty { return Int(medium[index - 1]) }
-        return wide[index - 1]
+        switch self {
+        case .bytes(let values): return Int(values[index - 1])
+        case .short(let values): return Int(values[index - 1])
+        case .medium(let values): return Int(values[index - 1])
+        case .wide(let values): return values[index - 1]
+        }
     }
 
     var bufferBytes: Int {
-        preparedBufferBytes(short) + preparedBufferBytes(medium) + preparedBufferBytes(wide)
+        switch self {
+        case .bytes(let values): return preparedBufferBytes(values)
+        case .short(let values): return preparedBufferBytes(values)
+        case .medium(let values): return preparedBufferBytes(values)
+        case .wide(let values): return preparedBufferBytes(values)
+        }
     }
 }
 
@@ -64,17 +103,39 @@ struct SegmentText: Sendable {
         let spelling: String
     }
 
+    struct Builder {
+        private var text: SegmentText
+        private var ends: TextEnds.Builder
+
+        init(source: String, count: Int) {
+            let snapshot = SegmentText(source: source)
+            text = snapshot
+            ends = TextEnds.Builder(count: count, maximum: snapshot.source.length)
+        }
+
+        var source: NSString { text.source }
+
+        mutating func append(_ spelling: String, range: NSRange, breakable: Bool) {
+            text.append(spelling, range: range, breakable: breakable, ends: &ends)
+        }
+
+        var frozen: SegmentText {
+            var result = text
+            result.ends = ends.frozen
+            return result
+        }
+    }
+
     private let snapshot: ImmutableSpelling
     var source: NSString { snapshot.value }
-    private var ends: TextEnds
+    private var ends = TextEnds.bytes([])
     private var exceptions: [Int: Exception] = [:]
     private var graphemeEnds: [Int: TextEnds] = [:]
     private var spellingBytes: Int
 
-    init(source string: String = "", count: Int = 0) {
+    init(source string: String = "") {
         let spelling = ImmutableSpelling(string)
         snapshot = spelling
-        ends = TextEnds(count: count, maximum: spelling.value.length)
         let bytes = string.isContiguousUTF8 ? string.utf8.count : spelling.value.length * 2
         spellingBytes = bytes == 0 ? 0 : 32 + bytes
     }
@@ -90,9 +151,11 @@ struct SegmentText: Sendable {
         return offset == end
     }
 
-    mutating func append(_ text: String, range: NSRange, breakable: Bool) {
+    private mutating func append(
+        _ text: String, range: NSRange, breakable: Bool, ends: inout TextEnds.Builder
+    ) {
         let index = ends.count
-        let start = ends.boundary(index)
+        let start = ends.last
         let valid =
             range.location >= 0 && range.length >= 0
             && range.location <= source.length && range.length <= source.length - range.location
@@ -110,46 +173,58 @@ struct SegmentText: Sendable {
         let length = text.utf16.count
         let count = text.count
         guard count != length else { return }
-        var offsets = TextEnds(count: count, maximum: length)
+        var offsets = TextEnds.Builder(count: count, maximum: length)
         var offset = 0
         for character in text {
             offset += String(character).utf16.count
             offsets.append(offset)
         }
-        spellingBytes += offsets.bufferBytes
-        graphemeEnds[index] = offsets
+        let boundaries = offsets.frozen
+        spellingBytes += boundaries.bufferBytes
+        graphemeEnds[index] = boundaries
     }
 
-    func start(at index: Int) -> Int {
+    /// Once the tokens are final, their lengths can replace the per-segment ends. Exact
+    /// exceptions retain the original independent boundaries and measured values.
+    mutating func measurements(
+        widths: [Float], kinds: [SegmentBreakKind], metrics: inout VerticalMetrics
+    ) -> CompactMeasurements {
+        guard exceptions.isEmpty else { return .direct(widths: widths, kinds: kinds) }
+        return .pack(widths: widths, kinds: kinds, ends: &ends, metrics: &metrics)
+    }
+
+    func start(at index: Int, in measurements: CompactMeasurements) -> Int {
         if !exceptions.isEmpty, let item = exceptions[index] { return item.range.location }
-        return ends.boundary(index)
+        return measurements.boundary(index, ends: ends)
     }
 
-    func length(at index: Int) -> Int {
+    func length(at index: Int, in measurements: CompactMeasurements) -> Int {
         if !exceptions.isEmpty, let item = exceptions[index] { return item.range.length }
-        return ends.boundary(index + 1) - ends.boundary(index)
+        return measurements.length(at: index, ends: ends)
     }
 
-    func string(at index: Int) -> String {
+    func string(at index: Int, in measurements: CompactMeasurements) -> String {
         if !exceptions.isEmpty, let item = exceptions[index] { return item.spelling }
-        let start = ends.boundary(index)
-        return source.substring(
-            with: NSRange(location: start, length: ends.boundary(index + 1) - start))
+        let start = measurements.boundary(index, ends: ends)
+        let length = measurements.length(at: index, ends: ends)
+        return source.substring(with: NSRange(location: start, length: length))
     }
 
     func ownsSpelling(at index: Int) -> Bool {
         !exceptions.isEmpty && exceptions[index] != nil
     }
 
-    func prefixLength(at index: Int, graphemes: Int, breakable: Bool) -> Int {
-        guard breakable else { return string(at: index).prefix(graphemes).utf16.count }
+    func prefixLength(at index: Int, graphemes: Int, core: PreparedCore) -> Int {
+        guard core.breakableWidths[index] != nil else {
+            return string(at: index, in: core.measurements).prefix(graphemes).utf16.count
+        }
         if !graphemeEnds.isEmpty, let offsets = graphemeEnds[index] {
             return offsets.boundary(min(graphemes, offsets.count))
         }
         if !exceptions.isEmpty, let item = exceptions[index] {
             return min(graphemes, item.spelling.utf16.count)
         }
-        return min(graphemes, length(at: index))
+        return min(graphemes, length(at: index, in: core.measurements))
     }
 
     var bufferBytes: Int {
@@ -169,6 +244,7 @@ enum VerticalMetrics: Sendable {
 
     case uniform(Pair)
     case indexed([Pair], [UInt8])
+    case inline([Pair])
     case dense([Pair])
 
     init(_ values: [Pair]) {
@@ -206,10 +282,11 @@ enum VerticalMetrics: Sendable {
             ? .indexed(pairs, indices) : .dense(values)
     }
 
-    subscript(index: Int) -> Pair {
+    func pair(at index: Int, in measurements: CompactMeasurements) -> Pair {
         switch self {
         case .uniform(let pair): return pair
         case .indexed(let pairs, let indices): return pairs[Int(indices[index])]
+        case .inline(let pairs): return pairs[Int(measurements[index].metric)]
         case .dense(let pairs): return pairs[index]
         }
     }
@@ -217,7 +294,8 @@ enum VerticalMetrics: Sendable {
     var pairBytes: Int {
         switch self {
         case .uniform: return 0
-        case .indexed(let pairs, _), .dense(let pairs): return preparedBufferBytes(pairs)
+        case .indexed(let pairs, _), .inline(let pairs), .dense(let pairs):
+            return preparedBufferBytes(pairs)
         }
     }
 
@@ -233,6 +311,7 @@ enum VerticalMetrics: Sendable {
         switch self {
         case .uniform(let pair): return .uniform(scale(pair))
         case .indexed(let pairs, let indices): return .indexed(pairs.map(scale), indices)
+        case .inline(let pairs): return .inline(pairs.map(scale))
         case .dense(let pairs): return .dense(pairs.map(scale))
         }
     }
@@ -246,23 +325,24 @@ enum VerticalMetrics: Sendable {
 /// `utf16Range(of:)` maps a laid-out line back onto the source string.
 public struct PreparedAttributedText: @unchecked Sendable {
     /// A scale view holds these measurements directly. A materialized scale shares the text,
-    /// kinds, chunks and metric indices, and has no reference back to the view that made it.
+    /// segment indices, chunks and metric indices, and has no reference back to the prior view.
     private final class Storage: Sendable {
         let core: PreparedCore
         let text: SegmentText
         let vertical: VerticalMetrics
         let measurementBytes: Int
-        let bytes: Int
+
+        var bytes: Int {
+            measurementBytes + text.bufferBytes + vertical.indexBytes
+                + core.measurements.sharedBytes + core.chunks.bufferBytes
+        }
 
         init(core: PreparedCore, text: SegmentText, vertical: VerticalMetrics) {
             self.core = core
             self.text = text
             self.vertical = vertical
-            let header = MemoryLayout<(PreparedCore, SegmentText, VerticalMetrics, Int, Int)>.stride
+            let header = MemoryLayout<(PreparedCore, SegmentText, VerticalMetrics, Int)>.stride
             measurementBytes = 16 + header + core.measurementBytes + vertical.pairBytes
-            bytes =
-                measurementBytes + text.bufferBytes + vertical.indexBytes
-                + preparedBufferBytes(core.kinds) + preparedBufferBytes(core.chunks)
         }
     }
 
@@ -276,6 +356,7 @@ public struct PreparedAttributedText: @unchecked Sendable {
         var strings: [String]?
         var starts: [Int]?
         var lengths: [Int]?
+        var kinds: [SegmentBreakKind]?
         var widths: [Float]?
         var ascents: [Float]?
         var descents: [Float]?
@@ -283,7 +364,24 @@ public struct PreparedAttributedText: @unchecked Sendable {
         var bytes = 0
     }
 
-    private let projections = OSAllocatedUnfairLock(initialState: Projections())
+    // Keep only a nullable reference in the lock until a caller requests an array or a
+    // second scale. The mutable box never leaves this lock. Only Sendable values can leave.
+    private final class ProjectionBox {
+        var value = Projections()
+    }
+
+    private let projections = OSAllocatedUnfairLock<ProjectionBox?>(uncheckedState: nil)
+
+    private func withProjections<Value: Sendable>(
+        _ body: @Sendable (inout Projections) -> Value
+    ) -> Value {
+        projections.withLock { box in
+            if let box { return body(&box.value) }
+            let created = ProjectionBox()
+            box = created
+            return body(&created.value)
+        }
+    }
 
     private init(storage: Storage, scale: Float?, sourceLength: Int) {
         self.storage = storage
@@ -301,28 +399,31 @@ public struct PreparedAttributedText: @unchecked Sendable {
         core: PreparedCore, segments: [String], utf16Starts: [Int], utf16Lengths: [Int],
         ascents: [Float], descents: [Float], sourceLength: Int
     ) {
-        var text = SegmentText(source: segments.joined(), count: segments.count)
+        var text = SegmentText.Builder(source: segments.joined(), count: segments.count)
         for i in segments.indices {
             let range = NSRange(location: utf16Starts[i], length: utf16Lengths[i])
             text.append(segments[i], range: range, breakable: core.breakableWidths[i] != nil)
         }
         let metrics = VerticalMetrics(segments.indices.map { (ascents[$0], descents[$0]) })
-        self.init(core: core, text: text, metrics: metrics, sourceLength: sourceLength)
+        self.init(core: core, text: text.frozen, metrics: metrics, sourceLength: sourceLength)
     }
 
     /// Estimated retained storage for this preparation, including requested array projections.
     /// The caller's attributed string and layout geometry are outside this estimate.
     public var estimatedStorageBytes: Int {
-        MemoryLayout<Self>.stride + MemoryLayout<Projections>.stride + 32
-            + storage.bytes + projections.withLock { $0.bytes }
+        let projected = projections.withLock { box in
+            guard let box else { return 0 }
+            return 16 + MemoryLayout<Projections>.stride + box.value.bytes
+        }
+        return MemoryLayout<Self>.stride + 32 + storage.bytes + projected
     }
 
     /// The text of each segment, in order.
     public var segments: [String] {
-        projections.withLock { cache in
+        withProjections { cache in
             if let strings = cache.strings { return strings }
-            let strings = storage.core.kinds.indices.map { index in
-                let string = storage.text.string(at: index)
+            let strings = storage.core.measurements.indices.map { index in
+                let string = storage.text.string(at: index, in: storage.core.measurements)
                 let bytes = string.utf8.count
                 if bytes >= MemoryLayout<String>.size, !storage.text.ownsSpelling(at: index) {
                     cache.bytes += 32 + bytes
@@ -337,9 +438,11 @@ public struct PreparedAttributedText: @unchecked Sendable {
 
     /// UTF-16 location of each segment in the source string.
     public var utf16Starts: [Int] {
-        projections.withLock { cache in
+        withProjections { cache in
             if let starts = cache.starts { return starts }
-            let starts = storage.core.kinds.indices.map { storage.text.start(at: $0) }
+            let starts = storage.core.measurements.indices.map {
+                storage.text.start(at: $0, in: storage.core.measurements)
+            }
             cache.bytes += preparedBufferBytes(starts)
             cache.starts = starts
             return starts
@@ -348,9 +451,11 @@ public struct PreparedAttributedText: @unchecked Sendable {
 
     /// UTF-16 length of each segment.
     public var utf16Lengths: [Int] {
-        projections.withLock { cache in
+        withProjections { cache in
             if let lengths = cache.lengths { return lengths }
-            let lengths = storage.core.kinds.indices.map { storage.text.length(at: $0) }
+            let lengths = storage.core.measurements.indices.map {
+                storage.text.length(at: $0, in: storage.core.measurements)
+            }
             cache.bytes += preparedBufferBytes(lengths)
             cache.lengths = lengths
             return lengths
@@ -359,9 +464,9 @@ public struct PreparedAttributedText: @unchecked Sendable {
 
     /// Typographic ascent of each segment, from the fonts its runs carry.
     public var ascents: [Float] {
-        projections.withLock { cache in
+        withProjections { cache in
             if let ascents = cache.ascents { return ascents }
-            let ascents = storage.core.kinds.indices.map { metrics(at: $0).ascent }
+            let ascents = storage.core.measurements.indices.map { metrics(at: $0).ascent }
             cache.bytes += preparedBufferBytes(ascents)
             cache.ascents = ascents
             return ascents
@@ -370,9 +475,9 @@ public struct PreparedAttributedText: @unchecked Sendable {
 
     /// Typographic descent of each segment.
     public var descents: [Float] {
-        projections.withLock { cache in
+        withProjections { cache in
             if let descents = cache.descents { return descents }
-            let descents = storage.core.kinds.indices.map { metrics(at: $0).descent }
+            let descents = storage.core.measurements.indices.map { metrics(at: $0).descent }
             cache.bytes += preparedBufferBytes(descents)
             cache.descents = descents
             return descents
@@ -382,34 +487,54 @@ public struct PreparedAttributedText: @unchecked Sendable {
     /// UTF-16 length of the source string.
     public let sourceLength: Int
 
-    public var segmentCount: Int { storage.core.kinds.count }
-    public var isEmpty: Bool { storage.core.kinds.isEmpty }
-    public var kinds: [SegmentBreakKind] { storage.core.kinds }
+    public var segmentCount: Int { storage.core.measurements.count }
+    public var isEmpty: Bool { storage.core.measurements.isEmpty }
+
+    public var kinds: [SegmentBreakKind] {
+        if case .direct(_, let kinds) = storage.core.measurements { return kinds }
+        return withProjections { cache in
+            if let kinds = cache.kinds { return kinds }
+            let kinds = storage.core.measurements.map(\.kind)
+            cache.bytes += preparedBufferBytes(kinds)
+            cache.kinds = kinds
+            return kinds
+        }
+    }
+
     public var widths: [Float] {
-        guard let scaleFactor else { return storage.core.widths }
-        return projections.withLock { cache in
+        if scaleFactor == nil, case .direct(let widths, _) = storage.core.measurements {
+            return widths
+        }
+        return withProjections { cache in
             if let widths = cache.widths { return widths }
-            let widths = storage.core.widths.map { $0 * scaleFactor }
+            let widths = storage.core.measurements.map {
+                scaledMeasurement($0.width, by: scaleFactor)
+            }
             cache.bytes += preparedBufferBytes(widths)
             cache.widths = widths
             return widths
         }
     }
 
+    /// The break classification of one segment.
+    public func kind(at index: Int) -> SegmentBreakKind {
+        storage.core.measurements[index].kind
+    }
+
     /// The measured width of one segment.
     public func width(at index: Int) -> Float {
-        scaledMeasurement(storage.core.widths[index], by: scaleFactor)
+        scaledMeasurement(storage.core.measurements[index].width, by: scaleFactor)
     }
 
     /// True when all characters of the segment are whitespace.
     public func isWhitespace(at index: Int) -> Bool {
-        storage.text.string(at: index).allSatisfy(\.isWhitespace)
+        storage.text.string(at: index, in: storage.core.measurements).allSatisfy(\.isWhitespace)
     }
 
     /// The measured ascent and descent of one segment.
     public func metrics(at index: Int) -> (ascent: Float, descent: Float) {
-        precondition(storage.core.kinds.indices.contains(index))
-        let pair = storage.vertical[index]
+        precondition(storage.core.measurements.indices.contains(index))
+        let pair = storage.vertical.pair(at: index, in: storage.core.measurements)
         guard let scaleFactor else { return pair }
         return (pair.ascent * scaleFactor, pair.descent * scaleFactor)
     }
@@ -418,11 +543,10 @@ public struct PreparedAttributedText: @unchecked Sendable {
     /// segment is the end of the string.
     public func utf16Offset(of cursor: LayoutCursor) -> Int {
         guard cursor.segmentIndex < segmentCount else { return sourceLength }
-        var offset = storage.text.start(at: cursor.segmentIndex)
+        var offset = storage.text.start(at: cursor.segmentIndex, in: storage.core.measurements)
         if cursor.graphemeIndex > 0 {
             offset += storage.text.prefixLength(
-                at: cursor.segmentIndex, graphemes: cursor.graphemeIndex,
-                breakable: storage.core.breakableWidths[cursor.segmentIndex] != nil)
+                at: cursor.segmentIndex, graphemes: cursor.graphemeIndex, core: storage.core)
         }
         return offset
     }
@@ -441,7 +565,7 @@ public struct PreparedAttributedText: @unchecked Sendable {
         var high = segmentCount
         while low < high {
             let mid = (low + high) / 2
-            if storage.text.start(at: mid) < offset {
+            if storage.text.start(at: mid, in: storage.core.measurements) < offset {
                 low = mid + 1
             } else {
                 high = mid
@@ -477,14 +601,16 @@ extension PreparedAttributedText {
     // so the next view keeps exactly one factor and never retains a chain of earlier views.
     private var materialized: Storage {
         guard let scaleFactor else { return storage }
-        return projections.withLock { cache in
+        return withProjections { cache in
             if let result = cache.materialized { return result }
             let result = Storage(
                 core: storage.core.scaled(by: scaleFactor, scaledWidths: cache.widths),
                 text: storage.text, vertical: storage.vertical.scaled(by: scaleFactor))
             cache.bytes += result.measurementBytes
-            if let widths = cache.widths { cache.bytes -= preparedBufferBytes(widths) }
-            cache.widths = result.core.widths
+            if case .direct(let widths, _) = result.core.measurements {
+                if cache.widths != nil { cache.bytes -= preparedBufferBytes(widths) }
+                cache.widths = widths
+            }
             cache.materialized = result
             return result
         }

@@ -38,6 +38,12 @@ final class AttributedMeasurementMemo {
         let style: Style
         let runBreaks: [Int]
 
+        // The fixed charge covers the key, metrics, text storage header, and dictionary bucket.
+        var cost: Int {
+            let runs = runBreaks.isEmpty ? 0 : 32 + runBreaks.capacity * MemoryLayout<Int>.stride
+            return 128 + text.utf8.count + runs
+        }
+
         static func == (lhs: Self, rhs: Self) -> Bool {
             // CoreText receives the original code units, including decomposed spellings.
             guard lhs.style == rhs.style, lhs.runBreaks == rhs.runBreaks,
@@ -79,7 +85,7 @@ final class AttributedMeasurementMemo {
         if let pointer = pthread_getspecific(threadKey) {
             return Unmanaged<AttributedMeasurementMemo>.fromOpaque(pointer).takeUnretainedValue()
         }
-        let memo = AttributedMeasurementMemo(byteLimit: attributedMeasurementCacheByteLimit)
+        let memo = AttributedMeasurementMemo(workerByteLimit: attributedMeasurementCacheByteLimit)
         let retained = Unmanaged.passRetained(memo)
         if pthread_setspecific(threadKey, retained.toOpaque()) != 0 { retained.release() }
         return memo
@@ -109,7 +115,25 @@ final class AttributedMeasurementMemo {
         }
     }
 
+    // A worker keeps two generations of first uses so a repeat across a rotation can still hit.
+    // Promotion moves the stored key with its original run-array capacity and byte charge.
+    private struct FirstUses {
+        var values: [Key: Metrics] = [:]
+        var bytes = 0
+
+        mutating func take(_ key: Key) -> (key: Key, value: Metrics)? {
+            guard let index = values.index(forKey: key) else { return nil }
+            let item = values.remove(at: index)
+            bytes -= item.key.cost
+            return item
+        }
+    }
+
     private let byteLimit: Int
+    private let rotationBytes: Int?
+    private var recent = FirstUses()
+    private var older = FirstUses()
+    private var insertions = 0
     // The charge covers a CoreText copy, its source owner and their dictionary bucket.
     private static let fontCost = 1024
     private var entries: [Key: Metrics] = [:]
@@ -121,12 +145,22 @@ final class AttributedMeasurementMemo {
 
     init(byteLimit: Int) {
         self.byteLimit = byteLimit
+        rotationBytes = nil
+    }
+
+    init(workerByteLimit: Int) {
+        byteLimit = workerByteLimit
+        // Together the two generations normally occupy 1/1024 of the configured bytes.
+        // Repeated measurements and fonts share the full limit with both generations.
+        rotationBytes = max(1, workerByteLimit / 2048)
     }
 
     func measurementFont(for address: UnsafeRawPointer?) -> AnyObject {
         if let font = fonts[address] { return font.copy }
         // A mixed run can introduce a font without a metric entry of its own.
-        guard !entries.isEmpty, Self.fontCost < byteLimit - estimatedBytes else {
+        guard !entries.isEmpty || recent.bytes > 0 || older.bytes > 0,
+            Self.fontCost < byteLimit - estimatedBytes
+        else {
             return Font.copy(of: address)
         }
         let font = Font(address)
@@ -143,16 +177,20 @@ final class AttributedMeasurementMemo {
         spelling.makeContiguousUTF8()
         let key = Key(text: spelling, style: style, runBreaks: runBreaks)
         if let cached = entries[key] { return cached }
+        if rotationBytes != nil, let hit = recent.take(key) ?? older.take(key) {
+            entries[hit.key] = hit.value
+            return hit.value
+        }
 
-        // The fixed charge covers the key, metrics, text storage header, and dictionary bucket.
-        let runCost = runBreaks.isEmpty ? 0 : 32 + runBreaks.capacity * MemoryLayout<Int>.stride
-        let keyCost = 128 + spelling.utf8.count + runCost
+        let keyCost = key.cost
         // A missing source font needs no address pin, even when only the metrics fit.
         let keepFont = style.font != nil || keyCost + Self.fontCost < byteLimit
         var needsFont = keepFont && fonts.index(forKey: style.font) == nil
         var cost = keyCost + (needsFont ? Self.fontCost : 0)
         if cost >= byteLimit - estimatedBytes {
             entries.removeAll()
+            recent = FirstUses()
+            older = FirstUses()
             fonts.removeAll()
             estimatedBytes = 0
             generation &+= 1
@@ -163,9 +201,31 @@ final class AttributedMeasurementMemo {
         if needsFont { fonts[style.font] = Font(style.font) }
         estimatedBytes += cost
         let reservedGeneration = generation
+        let before = insertions
         let result = onMiss()
         // A nested miss can clear the reservation and its font while it builds the line.
-        if generation == reservedGeneration { entries[key] = result }
+        guard generation == reservedGeneration else { return result }
+        guard let rotationBytes else {
+            entries[key] = result
+            return result
+        }
+        // A nested measurement of this key already owns its charge. The font has one owner.
+        if before != insertions,
+            entries[key] != nil || recent.values[key] != nil || older.values[key] != nil
+        {
+            estimatedBytes -= keyCost
+            return result
+        }
+        // Rotate completed measurements only. A single key larger than the normal span gets
+        // a generation of its own if it fits the full limit. Pending reservations stay charged.
+        if recent.bytes > 0, keyCost > rotationBytes - recent.bytes {
+            estimatedBytes -= older.bytes
+            older = recent
+            recent = FirstUses()
+        }
+        recent.values[key] = result
+        recent.bytes += keyCost
+        insertions &+= 1
         return result
     }
 }
