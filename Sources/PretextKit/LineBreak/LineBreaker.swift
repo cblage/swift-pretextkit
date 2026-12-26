@@ -32,50 +32,47 @@ func countPreparedLinesSimple(_ core: PreparedCore, maxWidth: Float) -> Int {
 
     return core.widths.withUnsafeBufferPointer { widthsBuf in
         core.kinds.withUnsafeBufferPointer { kindsBuf in
-            core.breakableWidths.withUnsafeBufferPointer { breakableBuf in
+            for i in 0..<count {
+                let w = widthsBuf[i]
+                let kind = kindsBuf[i]
 
-                for i in 0..<count {
-                    let w = widthsBuf[i]
-                    let kind = kindsBuf[i]
+                if !hasContent {
+                    if kind.isSimpleCollapsibleSpace { continue }
+                    lineW = w
+                    hasContent = true
 
-                    if !hasContent {
-                        if kind.isSimpleCollapsibleSpace { continue }
-                        lineW = w
-                        hasContent = true
-
-                        if w > maxWidth + lineFitEpsilon, let graphemeWidths = breakableBuf[i] {
-                            lineCount += breakOverflowGraphemes(
-                                graphemeWidths: graphemeWidths,
-                                lineW: &lineW,
-                                maxWidth: maxWidth,
-                                hasContent: &hasContent
-                            )
-                        }
-                        continue
+                    if w > maxWidth + lineFitEpsilon, let graphemeWidths = core.breakableWidths[i] {
+                        lineCount += breakOverflowGraphemes(
+                            graphemeWidths: graphemeWidths,
+                            lineW: &lineW,
+                            maxWidth: maxWidth,
+                            hasContent: &hasContent
+                        )
                     }
-
-                    if lineW + w <= maxWidth + lineFitEpsilon {
-                        lineW += w
-                    } else if kind.isSimpleCollapsibleSpace {
-                        continue
-                    } else {
-                        lineCount += 1
-                        lineW = w
-                        hasContent = true
-
-                        if w > maxWidth + lineFitEpsilon, let graphemeWidths = breakableBuf[i] {
-                            lineCount += breakOverflowGraphemes(
-                                graphemeWidths: graphemeWidths,
-                                lineW: &lineW,
-                                maxWidth: maxWidth,
-                                hasContent: &hasContent
-                            )
-                        }
-                    }
+                    continue
                 }
 
-                return lineCount
+                if lineW + w <= maxWidth + lineFitEpsilon {
+                    lineW += w
+                } else if kind.isSimpleCollapsibleSpace {
+                    continue
+                } else {
+                    lineCount += 1
+                    lineW = w
+                    hasContent = true
+
+                    if w > maxWidth + lineFitEpsilon, let graphemeWidths = core.breakableWidths[i] {
+                        lineCount += breakOverflowGraphemes(
+                            graphemeWidths: graphemeWidths,
+                            lineW: &lineW,
+                            maxWidth: maxWidth,
+                            hasContent: &hasContent
+                        )
+                    }
+                }
             }
+
+            return lineCount
         }
     }
 }
@@ -134,8 +131,6 @@ private func countChunkLines(_ core: PreparedCore, chunk: PreparedLineChunk, max
 
     return core.widths.withUnsafeBufferPointer { widthsBuf in
         core.kinds.withUnsafeBufferPointer { kindsBuf in
-            core.lineEndFitAdvances.withUnsafeBufferPointer { fitBuf in
-                core.breakableWidths.withUnsafeBufferPointer { breakableBuf in
 
     var lineCount = 1
     var lineW: Float = 0
@@ -156,7 +151,7 @@ private func countChunkLines(_ core: PreparedCore, chunk: PreparedLineChunk, max
             hasContent = true
             if kind.canBreakAfter { pendingBreakIndex = i }
 
-            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = breakableBuf[i] {
+            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = core.breakableWidths[i] {
                 lineCount += breakOverflowGraphemes(
                     graphemeWidths: graphemeWidths, lineW: &lineW,
                     maxWidth: maxWidth, hasContent: &hasContent
@@ -166,7 +161,7 @@ private func countChunkLines(_ core: PreparedCore, chunk: PreparedLineChunk, max
             continue
         }
 
-        let fitW = lineW + fitBuf[i]
+        let fitW = lineW + core.fitAdvance(at: i)
         if fitW <= maxWidth + lineFitEpsilon {
             lineW += advance
             if kind.canBreakAfter { pendingBreakIndex = i }
@@ -179,7 +174,7 @@ private func countChunkLines(_ core: PreparedCore, chunk: PreparedLineChunk, max
             pendingBreakIndex = -1
             if kind.canBreakAfter { pendingBreakIndex = i }
 
-            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = breakableBuf[i] {
+            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = core.breakableWidths[i] {
                 lineCount += breakOverflowGraphemes(
                     graphemeWidths: graphemeWidths,
                     lineW: &lineW, maxWidth: maxWidth, hasContent: &hasContent
@@ -192,7 +187,7 @@ private func countChunkLines(_ core: PreparedCore, chunk: PreparedLineChunk, max
             hasContent = true
             pendingBreakIndex = -1
 
-            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = breakableBuf[i] {
+            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = core.breakableWidths[i] {
                 lineCount += breakOverflowGraphemes(
                     graphemeWidths: graphemeWidths,
                     lineW: &lineW, maxWidth: maxWidth, hasContent: &hasContent
@@ -203,8 +198,6 @@ private func countChunkLines(_ core: PreparedCore, chunk: PreparedLineChunk, max
 
     return lineCount
 
-                }
-            }
         }
     }
 }
@@ -263,9 +256,6 @@ private func walkChunkLines(
 
     core.widths.withUnsafeBufferPointer { widthsBuf in
         core.kinds.withUnsafeBufferPointer { kindsBuf in
-            core.lineEndFitAdvances.withUnsafeBufferPointer { fitBuf in
-                core.lineEndPaintAdvances.withUnsafeBufferPointer { paintBuf in
-                    core.breakableWidths.withUnsafeBufferPointer { breakableBuf in
 
     var lineStart = start
     var lineStartGrapheme = 0
@@ -288,10 +278,10 @@ private func walkChunkLines(
             if lineStart > i { lineStart = i }
             if kind.canBreakAfter {
                 pendingBreakIndex = i
-                pendingBreakPaintWidth = paintBuf[i]
+                pendingBreakPaintWidth = core.paintAdvance(at: i)
             }
 
-            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = breakableBuf[i] {
+            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = core.breakableWidths[i] {
                 emitGraphemeBreakLines(
                     segmentIndex: i, graphemeWidths: graphemeWidths, maxWidth: maxWidth,
                     lineStart: &lineStart, lineStartGrapheme: &lineStartGrapheme,
@@ -302,7 +292,7 @@ private func walkChunkLines(
             continue
         }
 
-        let fitW = lineW + fitBuf[i]
+        let fitW = lineW + core.fitAdvance(at: i)
         if fitW <= maxWidth + lineFitEpsilon {
             lineW += advance
             if kind.canBreakAfter {
@@ -333,7 +323,7 @@ private func walkChunkLines(
                 pendingBreakPaintWidth = advance
             }
 
-            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = breakableBuf[i] {
+            if advance > maxWidth + lineFitEpsilon, let graphemeWidths = core.breakableWidths[i] {
                 emitGraphemeBreakLines(
                     segmentIndex: i, graphemeWidths: graphemeWidths, maxWidth: maxWidth,
                     lineStart: &lineStart, lineStartGrapheme: &lineStartGrapheme,
@@ -351,9 +341,6 @@ private func walkChunkLines(
         ))
     }
 
-                    }
-                }
-            }
         }
     }
 }

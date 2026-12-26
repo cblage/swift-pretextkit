@@ -145,7 +145,7 @@ public func layoutNextLine(
     guard start.segmentIndex < totalSegments else { return nil }
 
     var result: LayoutLine?
-    walkSingleLine(core, segments: segments, start: start, maxWidth: Float(maxWidth)) { internal_line in
+    walkSingleLine(core, start: start, maxWidth: Float(maxWidth)) { internal_line in
         let text = materializeLineText(segments, core: core, line: internal_line)
         result = LayoutLine(
             text: text,
@@ -232,15 +232,15 @@ private func materializeLineText(
 /// line's width and the tab stop, never `maxWidth`.
 func walkSingleLine(
     _ core: PreparedCore,
-    segments: [String],
     start: LayoutCursor,
     maxWidth: Float,
+    scale: Float? = nil,
     tabStopAdvance: Float? = nil,
     onLine: (InternalLayoutLine) -> Void
 ) {
-    let totalSegments = segments.count
+    let totalSegments = core.kinds.count
     guard start.segmentIndex < totalSegments else { return }
-    let tabStop = tabStopAdvance ?? core.tabStopAdvance
+    let tabStop = tabStopAdvance ?? scaledMeasurement(core.tabStopAdvance, by: scale)
 
     var lineW: Float = 0
     var hasContent = false
@@ -270,10 +270,12 @@ func walkSingleLine(
 
         // A segment entered part-way — the tail of one an earlier line
         // broke inside — weighs its remaining graphemes alone.
-        var w = core.widths[i]
+        var w = scaledMeasurement(core.widths[i], by: scale)
         let graphemeStart = i == lineStart ? lineStartGrapheme : 0
         if graphemeStart > 0, let graphemeWidths = core.breakableWidths[i] {
-            w = graphemeWidths.dropFirst(graphemeStart).reduce(0, +)
+            w = graphemeWidths.dropFirst(graphemeStart).reduce(0) {
+                $0 + scaledMeasurement($1, by: scale)
+            }
         }
         let advance: Float = kind == .tab
             ? getTabAdvance(lineW: lineW, tabStopAdvance: tabStop)
@@ -293,7 +295,7 @@ func walkSingleLine(
                 var fitted: Float = 0
                 var grapheme = graphemeStart
                 while grapheme < graphemeWidths.count {
-                    let graphemeWidth = graphemeWidths[grapheme]
+                    let graphemeWidth = scaledMeasurement(graphemeWidths[grapheme], by: scale)
                     if grapheme > graphemeStart,
                         bounds.overflows(fitted + graphemeWidth, past: maxWidth)
                     {
@@ -318,13 +320,13 @@ func walkSingleLine(
             hasContent = true
             if kind.canBreakAfter {
                 pendingBreakIndex = i
-                pendingBreakPaintWidth = core.lineEndPaintAdvances[i]
+                pendingBreakPaintWidth = scaledMeasurement(core.paintAdvance(at: i), by: scale)
                 boundsAtBreak = bounds
             }
             continue
         }
 
-        let fitW = lineW + core.lineEndFitAdvances[i]
+        let fitW = lineW + scaledMeasurement(core.fitAdvance(at: i), by: scale)
         if bounds.fits(fitW, within: maxWidth) {
             lineW += advance
             if kind.canBreakAfter {
@@ -348,7 +350,7 @@ func walkSingleLine(
                         boundsAtBreak.refused,
                         reach(
                             core, from: i, count: totalSegments, fit: fitW,
-                            lineWidth: lineW + advance)))
+                            lineWidth: lineW + advance, scale: scale)))
                 : bounds
             onLine(InternalLayoutLine(
                 startSegmentIndex: lineStart,
@@ -384,19 +386,19 @@ func walkSingleLine(
 /// when it does not fit, so the reach is the last fit before such a space, a
 /// hard break or the end. The sums are the walker's own, in its order.
 private func reach(
-    _ core: PreparedCore, from index: Int, count: Int, fit: Float, lineWidth: Float
+    _ core: PreparedCore, from index: Int, count: Int, fit: Float, lineWidth: Float, scale: Float?
 ) -> Float {
     guard !core.kinds[index].canBreakAfter else { return fit }
     var reached = fit
     var width = lineWidth
     var next = index + 1
     while next < count, !core.kinds[next].canBreakAfter, core.kinds[next] != .hardBreak {
-        reached = width + core.lineEndFitAdvances[next]
-        width += core.widths[next]
+        reached = width + scaledMeasurement(core.fitAdvance(at: next), by: scale)
+        width += scaledMeasurement(core.widths[next], by: scale)
         next += 1
     }
     if next < count, core.kinds[next].canBreakAfter, !core.kinds[next].isSimpleCollapsibleSpace {
-        reached = width + core.lineEndFitAdvances[next]
+        reached = width + scaledMeasurement(core.fitAdvance(at: next), by: scale)
     }
     return reached
 }

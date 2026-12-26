@@ -35,106 +35,6 @@ public struct AttachmentMetrics: Sendable {
     }
 }
 
-/// The prepared form of an attributed string. Thread-safe and immutable.
-///
-/// Segment indices are shared with `LayoutCursor` and `LayoutLineRange`;
-/// `utf16Range(of:)` maps a laid-out line back onto the source string.
-public struct PreparedAttributedText: @unchecked Sendable {
-    let core: PreparedCore
-
-    /// The text of each segment, in order.
-    public let segments: [String]
-
-    /// UTF-16 location of each segment in the source string.
-    public let utf16Starts: [Int]
-
-    /// UTF-16 length of each segment.
-    public let utf16Lengths: [Int]
-
-    /// Typographic ascent of each segment, from the fonts its runs carry.
-    public let ascents: [Float]
-
-    /// Typographic descent of each segment.
-    public let descents: [Float]
-
-    /// UTF-16 length of the source string.
-    public let sourceLength: Int
-
-    public var segmentCount: Int { segments.count }
-    public var isEmpty: Bool { segments.isEmpty }
-    public var kinds: [SegmentBreakKind] { core.kinds }
-    public var widths: [Float] { core.widths }
-
-    /// The UTF-16 offset a cursor stands at. A cursor at or past the last
-    /// segment is the end of the string.
-    public func utf16Offset(of cursor: LayoutCursor) -> Int {
-        guard cursor.segmentIndex < segments.count else { return sourceLength }
-        var offset = utf16Starts[cursor.segmentIndex]
-        if cursor.graphemeIndex > 0 {
-            offset += segments[cursor.segmentIndex].prefix(cursor.graphemeIndex).utf16.count
-        }
-        return offset
-    }
-
-    /// The source range a laid-out line covers, hard-break character included
-    /// when the line ends on one.
-    public func utf16Range(of line: LayoutLineRange) -> NSRange {
-        let start = utf16Offset(of: line.start)
-        let end = max(start, utf16Offset(of: line.end))
-        return NSRange(location: start, length: end - start)
-    }
-
-    /// The cursor at the first segment starting at or after a UTF-16 offset.
-    public func cursor(atUTF16 offset: Int) -> LayoutCursor {
-        var low = 0
-        var high = utf16Starts.count
-        while low < high {
-            let mid = (low + high) / 2
-            if utf16Starts[mid] < offset {
-                low = mid + 1
-            } else {
-                high = mid
-            }
-        }
-        return LayoutCursor(segmentIndex: low, graphemeIndex: 0)
-    }
-
-    /// The tallest ascent and descent among a line's segments. Zero for a
-    /// line covering no segments.
-    public func lineMetrics(of line: LayoutLineRange) -> (ascent: CGFloat, descent: CGFloat) {
-        let first = min(line.start.segmentIndex, segments.count)
-        var last = min(line.end.segmentIndex, segments.count)
-        if line.end.graphemeIndex > 0 { last = min(last + 1, segments.count) }
-        guard first < last else { return (0, 0) }
-        var ascent: Float = 0
-        var descent: Float = 0
-        for i in first..<last {
-            ascent = max(ascent, ascents[i])
-            descent = max(descent, descents[i])
-        }
-        return (CGFloat(ascent), CGFloat(descent))
-    }
-}
-
-extension PreparedAttributedText {
-    /// The same text at another scale: every width, advance, ascent, and
-    /// descent multiplied by `factor` — pure arithmetic, no measuring — for
-    /// a caller whose fonts scale uniformly, an interface zoom: the breaks
-    /// the scaled text would take, from the prepare it already has.
-    public func scaled(by factor: CGFloat) -> PreparedAttributedText {
-        let f = Float(factor)
-        return PreparedAttributedText(
-            core: core.scaled(by: f),
-            segments: segments,
-            utf16Starts: utf16Starts,
-            utf16Lengths: utf16Lengths,
-            ascents: ascents.map { $0 * f },
-            descents: descents.map { $0 * f },
-            sourceLength: sourceLength
-        )
-    }
-}
-
 /// Segments and measures an attributed string with its own fonts.
 ///
 /// Expensive and one-time per string; safe on any thread. Reflow afterwards
@@ -171,16 +71,17 @@ func prepareAttributed(
                 simpleLineWalkFastPath: true, breakableWidths: [],
                 discretionaryHyphenWidth: 0, tabStopAdvance: 0, chunks: []
             ),
-            segments: [], utf16Starts: [], utf16Lengths: [], ascents: [], descents: [],
-            sourceLength: 0
+            text: SegmentText(), metrics: .dense([]), sourceLength: 0
         )
     }
 
+    let source = text.string
     let segmentation = normalizeForAttributed(
-        buildMergedSegmentation(text.string, whiteSpace: .preWrap)
+        buildMergedSegmentation(source, whiteSpace: .preWrap)
     )
     let measurer = makeMeasurer()
-    var builder = AttributedSegmentBuilder()
+    var builder = AttributedSegmentBuilder(
+        text: SegmentText(source: source, count: segmentation.count))
     builder.reserveCapacity(segmentation.count)
 
     let spaceWidth = measurer.measure(" ", fontAt: 0).width
@@ -196,9 +97,12 @@ func prepareAttributed(
         switch kind {
         case .softHyphen:
             let metrics = measurer.measure("-", fontAt: start)
+            // The font at a discretionary break can differ from the first run's font.
+            if metrics.width.bitPattern != hyphenWidth.bitPattern {
+                builder.hyphenAdvances[builder.kinds.count] = metrics.width
+            }
             builder.push(
                 text: segmentText, range: range, width: 0,
-                fitAdvance: metrics.width, paintAdvance: metrics.width,
                 kind: kind, ascent: metrics.ascent, descent: metrics.descent
             )
 
@@ -207,14 +111,14 @@ func prepareAttributed(
             // Its font's metrics still give an empty line its height.
             let metrics = measurer.measure(" ", fontAt: start)
             builder.push(
-                text: segmentText, range: range, width: 0, fitAdvance: 0, paintAdvance: 0,
+                text: segmentText, range: range, width: 0,
                 kind: kind, ascent: metrics.ascent, descent: metrics.descent
             )
 
         case .space, .preservedSpace:
             let metrics = measurer.measure(range, text: segmentText)
             builder.push(
-                text: segmentText, range: range, width: metrics.width, fitAdvance: 0, paintAdvance: 0,
+                text: segmentText, range: range, width: metrics.width,
                 kind: kind, ascent: metrics.ascent, descent: metrics.descent
             )
 
@@ -222,13 +126,12 @@ func prepareAttributed(
             let metrics = measurer.measure(range, text: segmentText)
             builder.push(
                 text: segmentText, range: range, width: metrics.width,
-                fitAdvance: metrics.width, paintAdvance: metrics.width,
                 kind: kind, ascent: metrics.ascent, descent: metrics.descent
             )
 
         case .zeroWidthBreak:
             builder.push(
-                text: segmentText, range: range, width: 0, fitAdvance: 0, paintAdvance: 0,
+                text: segmentText, range: range, width: 0,
                 kind: kind, ascent: 0, descent: 0
             )
 
@@ -236,7 +139,7 @@ func prepareAttributed(
             if segmentText == objectReplacement, let attachment = attachmentMetrics?(start) {
                 let width = Float(attachment.width)
                 builder.push(
-                    text: segmentText, range: range, width: width, fitAdvance: width, paintAdvance: width,
+                    text: segmentText, range: range, width: width,
                     kind: .text, ascent: Float(attachment.ascent), descent: Float(attachment.descent)
                 )
                 continue
@@ -254,10 +157,9 @@ func prepareAttributed(
             let breakable: ContiguousArray<Float>? =
                 (segmentation.isWordLike[i] && segmentText.count > 1
                     && metrics.width > overflowCandidateWidth)
-                ? measurer.graphemeWidths(range) : nil
+                ? measurer.graphemeWidths(range, in: builder.text.source) : nil
             builder.push(
                 text: segmentText, range: range, width: metrics.width,
-                fitAdvance: metrics.width, paintAdvance: metrics.width,
                 kind: .text, ascent: metrics.ascent, descent: metrics.descent, breakable: breakable
             )
         }
@@ -265,22 +167,18 @@ func prepareAttributed(
 
     let core = PreparedCore(
         widths: builder.widths,
-        lineEndFitAdvances: builder.lineEndFitAdvances,
-        lineEndPaintAdvances: builder.lineEndPaintAdvances,
+        lineEnds: .attributed(hyphens: builder.hyphenAdvances),
         kinds: builder.kinds,
         simpleLineWalkFastPath: builder.simpleLineWalkFastPath,
-        breakableWidths: builder.breakableWidths,
+        breakableWidths: BreakableWidths(count: builder.kinds.count, rows: builder.breakableWidths),
         discretionaryHyphenWidth: hyphenWidth,
         tabStopAdvance: tabStopAdvance,
         chunks: chunksSplitAtHardBreaks(builder.kinds)
     )
     return PreparedAttributedText(
         core: core,
-        segments: builder.segments,
-        utf16Starts: builder.starts,
-        utf16Lengths: builder.lengths,
-        ascents: builder.ascents,
-        descents: builder.descents,
+        text: builder.text,
+        metrics: VerticalMetrics(builder.metrics),
         sourceLength: length
     )
 }
@@ -312,10 +210,11 @@ public func layoutNextLine(
     maxWidth: CGFloat,
     tabStopAdvance: CGFloat? = nil
 ) -> LayoutLineRange? {
-    guard start.segmentIndex < prepared.segments.count else { return nil }
+    guard start.segmentIndex < prepared.segmentCount else { return nil }
     var result: LayoutLineRange?
     walkSingleLine(
-        prepared.core, segments: prepared.segments, start: start, maxWidth: Float(maxWidth),
+        prepared.measuredCore, start: start, maxWidth: Float(maxWidth),
+        scale: prepared.scaleFactor,
         tabStopAdvance: tabStopAdvance.map { Float($0) }
     ) { line in
         result = LayoutLineRange(
@@ -444,7 +343,6 @@ private func splitCJKIntoGraphemes(
         let metrics = measurer.measure(range, text: unitText)
         builder.push(
             text: unitText, range: range, width: metrics.width,
-            fitAdvance: metrics.width, paintAdvance: metrics.width,
             kind: .text, ascent: metrics.ascent, descent: metrics.descent
         )
     }
@@ -487,51 +385,33 @@ private func isKinsokuEndUnit(_ text: String) -> Bool {
 /// Collects measured segments with their source ranges and vertical metrics.
 private struct AttributedSegmentBuilder {
     var widths: [Float] = []
-    var lineEndFitAdvances: [Float] = []
-    var lineEndPaintAdvances: [Float] = []
+    var hyphenAdvances: [Int: Float] = [:]
     var kinds: [SegmentBreakKind] = []
-    var breakableWidths: [ContiguousArray<Float>?] = []
-    var segments: [String] = []
-    var starts: [Int] = []
-    var lengths: [Int] = []
-    var ascents: [Float] = []
-    var descents: [Float] = []
+    var breakableWidths: [Int: ContiguousArray<Float>] = [:]
+    var text: SegmentText
+    var metrics: [VerticalMetrics.Pair] = []
     var simpleLineWalkFastPath = true
 
     mutating func reserveCapacity(_ n: Int) {
         widths.reserveCapacity(n)
-        lineEndFitAdvances.reserveCapacity(n)
-        lineEndPaintAdvances.reserveCapacity(n)
         kinds.reserveCapacity(n)
-        breakableWidths.reserveCapacity(n)
-        segments.reserveCapacity(n)
-        starts.reserveCapacity(n)
-        lengths.reserveCapacity(n)
-        ascents.reserveCapacity(n)
-        descents.reserveCapacity(n)
+        metrics.reserveCapacity(n)
     }
 
     mutating func push(
         text: String,
         range: NSRange,
         width: Float,
-        fitAdvance: Float,
-        paintAdvance: Float,
         kind: SegmentBreakKind,
         ascent: Float,
         descent: Float,
         breakable: ContiguousArray<Float>? = nil
     ) {
         widths.append(width)
-        lineEndFitAdvances.append(fitAdvance)
-        lineEndPaintAdvances.append(paintAdvance)
         kinds.append(kind)
-        breakableWidths.append(breakable)
-        segments.append(text)
-        starts.append(range.location)
-        lengths.append(range.length)
-        ascents.append(ascent)
-        descents.append(descent)
+        if let breakable { breakableWidths[kinds.count - 1] = breakable }
+        self.text.append(text, range: range, breakable: breakable != nil)
+        metrics.append((ascent, descent))
         if kind != .text && kind != .space && kind != .zeroWidthBreak {
             simpleLineWalkFastPath = false
         }
@@ -671,8 +551,8 @@ final class AttributedSegmentMeasurer {
     }
 
     /// Each grapheme's own width within a range, for overflow breaking.
-    func graphemeWidths(_ range: NSRange) -> ContiguousArray<Float> {
-        let text = (source.string as NSString).substring(with: range)
+    func graphemeWidths(_ range: NSRange, in spelling: NSString? = nil) -> ContiguousArray<Float> {
+        let text = (spelling ?? (source.string as NSString)).substring(with: range)
         var widths = ContiguousArray<Float>()
         widths.reserveCapacity(text.count)
         var offset = range.location
