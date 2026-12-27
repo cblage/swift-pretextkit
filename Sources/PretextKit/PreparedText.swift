@@ -53,26 +53,45 @@ enum LineEndAdvances: Sendable {
 struct PreparedCore: @unchecked Sendable {
     /// Direct or indexed widths and break kinds in the same segment space.
     let measurements: CompactMeasurements
-    let lineEnds: LineEndAdvances
-
-    /// True if all segments are text, space, or zero-width-break —
-    /// enables a stripped-down fast-path line walker.
-    let simpleLineWalkFastPath: Bool
-
-    /// Per-grapheme widths for segments that may need overflow-wrap breaking.
-    /// `nil` for segments that don't need grapheme-level breaking.
-    let breakableWidths: BreakableWidths
 
     /// Width of a visible hyphen `-` in the current font.
     /// Used when a soft-hyphen break is chosen.
     let discretionaryHyphenWidth: Float
 
+    let lineEnds: LineEndAdvances
+
     /// Tab stop advance: `spaceWidth * 8`.
     let tabStopAdvance: Float
+
+    /// Per-grapheme widths for segments that may need overflow-wrap breaking.
+    /// `nil` for segments that don't need grapheme-level breaking.
+    let breakableWidths: BreakableWidths
+
+    /// True if all segments are text, space, or zero-width-break —
+    /// enables a stripped-down fast-path line walker.
+    let simpleLineWalkFastPath: Bool
 
     /// Hard-break chunk boundaries. Normal text has one chunk covering everything.
     /// Pre-wrap text with `\n` characters splits into multiple chunks.
     let chunks: PreparedLineChunks
+
+    init(
+        measurements: CompactMeasurements,
+        lineEnds: LineEndAdvances,
+        simpleLineWalkFastPath: Bool,
+        breakableWidths: BreakableWidths,
+        discretionaryHyphenWidth: Float,
+        tabStopAdvance: Float,
+        chunks: PreparedLineChunks
+    ) {
+        self.measurements = measurements
+        self.discretionaryHyphenWidth = discretionaryHyphenWidth
+        self.lineEnds = lineEnds
+        self.tabStopAdvance = tabStopAdvance
+        self.breakableWidths = breakableWidths
+        self.simpleLineWalkFastPath = simpleLineWalkFastPath
+        self.chunks = chunks
+    }
 
     @inline(__always)
     func fitAdvance(at index: Int, item: CompactMeasurements.Item) -> Float {
