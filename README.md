@@ -38,7 +38,7 @@ Based on [Cheng Lou's insight](https://github.com/chenglou/pretext) that text sh
 
 ## API
 
-PretextKit serves two use cases, same as the [original](https://github.com/chenglou/pretext):
+PretextKit supports both workflows from the [original](https://github.com/chenglou/pretext) and can also reflow attributed text.
 
 ### 1. Measure text height without CoreText in the loop
 
@@ -108,6 +108,33 @@ while let line = layoutNextLine(prepared, start: cursor, maxWidth: widthAtY(y)) 
 }
 ```
 
+### 3. Reflow attributed text without retaining its spelling
+
+`prepareAttributed` measures mixed fonts, sizes and kerning with preserved whitespace.
+Call `lineBreakData()` once on the preparation at the scale you need, then reuse the result at each width.
+
+```swift
+import Foundation
+import PretextKit
+
+let source = NSAttributedString(string: "One\ttwo\nA longer line of text")
+let data = prepareAttributed(source).lineBreakData()
+let widths: [CGFloat] = [160, 240]
+for width in widths {
+    var cursor = LayoutCursor.start
+    while let line = layoutNextLine(data, start: cursor, maxWidth: width, tabStopAdvance: 28) {
+        let metrics = data.lineMetrics(of: line)
+        print(line.width, metrics.ascent + metrics.descent)
+        cursor = line.end
+    }
+}
+```
+
+`AttributedLineBreakData` is a `Sendable` value that keeps only numeric measurements.
+It preserves the preparation's segment and grapheme cursors, line widths, width bounds and vertical metrics.
+Keep the source and its UTF-16 mapping separately for drawing, or retain the preparation to call `utf16Range(of:)`.
+`estimatedStorageBytes` includes the value and the capacities of all retained numeric buffers, which copies share.
+
 ### API summary
 
 | Function | Input | Output | Cost |
@@ -118,6 +145,9 @@ while let line = layoutNextLine(prepared, start: cursor, maxWidth: widthAtY(y)) 
 | `layoutWithLines(prepared, maxWidth, lineHeight)` | Segments + width | lines with text/width | Arithmetic + string build |
 | `walkLineRanges(prepared, maxWidth, onLine)` | Segments + width | line widths/cursors | Arithmetic only |
 | `layoutNextLine(prepared, start, maxWidth)` | Segments + cursor + width | single line or nil | Arithmetic + string build |
+| `prepareAttributed(_:attachmentMetrics:)` | NSAttributedString + optional attachment metrics | `PreparedAttributedText` | CoreText measurement |
+| `prepared.lineBreakData()` | PreparedAttributedText | `AttributedLineBreakData` | One-time numeric extraction |
+| `layoutNextLine(_:start:maxWidth:tabStopAdvance:)` | Attributed preparation or line break data + cursor + width + optional tab interval | `LayoutLineRange` or nil | Arithmetic only |
 | `clearCache()` | — | — | Frees measurement cache |
 | `setLocale(locale)` | Locale? | — | Retargets word segmenter |
 
@@ -239,7 +269,8 @@ setLocale(Locale(identifier: "ja"))
 
 **Overkill:** A single static label that renders once, or text that changes every frame (you'd re-run `prepare()` each time, losing the benefit).
 
-**Not supported:** Attributed strings with mixed fonts/sizes within a single text, rich text with inline images, or CSS modes beyond `normal` and `pre-wrap`.
+For inline attachments, supply `AttachmentMetrics` for each U+FFFC placeholder and draw the attachment yourself.
+The supported whitespace modes are `normal` and `pre-wrap`.
 
 ## Caveats
 
