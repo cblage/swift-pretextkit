@@ -52,11 +52,11 @@ enum CompactMeasurements: RandomAccessCollection, Sendable {
         }
 
         var units: UInt16 { UInt16(bits & 31) }
+        var metric: UInt8 { UInt8(((bits >> 29) & 1) | ((bits >> 30) & 2)) }
 
         @inline(__always)
         func unpacked() -> Item {
             let kind = SegmentBreakKind(rawValue: UInt8((bits >> 26) & 7))!
-            let metric = UInt8(((bits >> 29) & 1) | ((bits >> 30) & 2))
             return Item(
                 width: Float(bitPattern: bits & Self.widthMask), units: units,
                 kind: kind, metric: metric)

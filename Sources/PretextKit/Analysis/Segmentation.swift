@@ -2,115 +2,151 @@ import Foundation
 
 // MARK: - Word Segmentation via CFStringTokenizer
 
-/// A single piece from word segmentation + break-kind classification.
-struct SegmentationPiece {
-    var text: String
-    var isWordLike: Bool
-    var kind: SegmentBreakKind
-    var start: Int // UTF-16 offset into normalized string
+private final class WordTokenizerSlot {
+    private static let key = "PretextKit.WordTokenizerSlot" as NSString
+
+    static var current: WordTokenizerSlot {
+        let dictionary = Thread.current.threadDictionary
+        if let slot = dictionary[key] as? WordTokenizerSlot { return slot }
+        let slot = WordTokenizerSlot()
+        dictionary[key] = slot
+        return slot
+    }
+
+    var idle: (tokenizer: CFStringTokenizer, locale: Locale?, systemLocale: Locale)?
+}
+
+/// Use the tokenizer only inside this synchronous call. Nested calls need independent cursors.
+func withWordTokenizer<T>(
+    _ text: CFString, locale: Locale?, _ body: (CFStringTokenizer) throws -> T
+) rethrows -> T {
+    let slot = WordTokenizerSlot.current
+    // A snapshot detects changes even for an autoupdating locale. Keep nil automatic in CF.
+    let systemLocale = Locale.current
+    let range = CFRangeMake(0, CFStringGetLength(text))
+    let tokenizer: CFStringTokenizer
+    if let idle = slot.idle, idle.locale == locale, idle.systemLocale == systemLocale {
+        slot.idle = nil
+        tokenizer = idle.tokenizer
+        CFStringTokenizerSetString(tokenizer, text, range)
+    } else {
+        tokenizer = CFStringTokenizerCreate(
+            kCFAllocatorDefault, text, range, kCFStringTokenizerUnitWord,
+            locale.map { $0 as CFLocale }
+        )
+    }
+    defer {
+        // An empty range can leave the cursor holding the input. Move it onto a fixed token.
+        CFStringTokenizerSetString(tokenizer, "0" as CFString, CFRangeMake(0, 1))
+        _ = CFStringTokenizerAdvanceToNextToken(tokenizer)
+        slot.idle = (tokenizer, locale, systemLocale)
+    }
+    return try body(tokenizer)
 }
 
 /// Segments text into words using CFStringTokenizer, then classifies
 /// each character within segments by break kind.
-func segmentWords(_ text: String, locale: Locale?) -> [(text: String, isWordLike: Bool, utf16Start: Int)] {
+func streamSegmentationPieces(
+    _ text: String,
+    locale: Locale?,
+    whiteSpace: WhiteSpaceMode,
+    _ body: (_ text: String, _ isWordLike: Bool, _ kind: SegmentBreakKind, _ utf16Start: Int) ->
+        Void
+) {
     let cfStr = text as CFString
     let length = CFStringGetLength(cfStr)
-    guard length > 0 else { return [] }
+    guard length > 0 else { return }
 
-    let cfLocale = locale.map { $0 as CFLocale }
-    let tokenizer = CFStringTokenizerCreate(
-        kCFAllocatorDefault,
-        cfStr,
-        CFRangeMake(0, length),
-        kCFStringTokenizerUnitWord,
-        cfLocale
-    )
+    func streamUTF16(_ utf16: UnsafeBufferPointer<UInt16>) {
+        let base = utf16.baseAddress!
 
-    var results: [(text: String, isWordLike: Bool, utf16Start: Int)] = []
-    var lastEnd = 0
+        func emitRange(start: Int, end: Int, isWordLike: Bool) {
+            var pos = start
+            while pos < end {
+                let pieceStart = pos
+                let firstUnit = utf16[pos]
+                let kind = classifyUTF16Unit(firstUnit, whiteSpace: whiteSpace)
+                pos += 1
 
-    while true {
-        let tokenType = CFStringTokenizerAdvanceToNextToken(tokenizer)
-        if tokenType == [] { break }
+                while pos < end {
+                    if classifyUTF16Unit(utf16[pos], whiteSpace: whiteSpace) != kind {
+                        break
+                    }
+                    pos += 1
+                }
 
-        let range = CFStringTokenizerGetCurrentTokenRange(tokenizer)
-
-        // Gap before this token = non-word segment
-        if range.location > lastEnd {
-            let gapRange = CFRange(location: lastEnd, length: range.location - lastEnd)
-            let gapStr = CFStringCreateWithSubstring(kCFAllocatorDefault, cfStr, gapRange) as String
-            results.append((text: gapStr, isWordLike: false, utf16Start: lastEnd))
+                let pieceCount = pos - pieceStart
+                let pieceText: String
+                if pieceCount == 1 {
+                    switch firstUnit {
+                    case 0x0020: pieceText = " "
+                    case 0x000A: pieceText = "\n"
+                    case 0x0009: pieceText = "\t"
+                    default:
+                        pieceText = String(
+                            decoding: UnsafeBufferPointer(start: base + pieceStart, count: 1),
+                            as: UTF16.self
+                        )
+                    }
+                } else {
+                    pieceText = String(
+                        decoding: UnsafeBufferPointer(start: base + pieceStart, count: pieceCount),
+                        as: UTF16.self
+                    )
+                }
+                body(pieceText, kind == .text && isWordLike, kind, pieceStart)
+            }
         }
 
-        // The token itself = word-like segment
-        let tokenStr = CFStringCreateWithSubstring(kCFAllocatorDefault, cfStr, range) as String
-        results.append((text: tokenStr, isWordLike: true, utf16Start: range.location))
-        lastEnd = range.location + range.length
+        withWordTokenizer(cfStr, locale: locale) { tokenizer in
+            var lastEnd = 0
+            while true {
+                let tokenType = CFStringTokenizerAdvanceToNextToken(tokenizer)
+                if tokenType == [] { break }
+
+                let range = CFStringTokenizerGetCurrentTokenRange(tokenizer)
+                let tokenStart = range.location
+                let tokenEnd = tokenStart + range.length
+                guard tokenStart >= 0, range.length >= 0, tokenEnd <= length else { continue }
+
+                if tokenStart > lastEnd {
+                    emitRange(start: lastEnd, end: tokenStart, isWordLike: false)
+                }
+                if tokenEnd > tokenStart {
+                    emitRange(start: tokenStart, end: tokenEnd, isWordLike: true)
+                }
+                lastEnd = tokenEnd
+            }
+
+            if lastEnd < length {
+                emitRange(start: lastEnd, end: length, isWordLike: false)
+            }
+        }
     }
 
-    // Trailing non-word content
-    if lastEnd < length {
-        let gapRange = CFRange(location: lastEnd, length: length - lastEnd)
-        let gapStr = CFStringCreateWithSubstring(kCFAllocatorDefault, cfStr, gapRange) as String
-        results.append((text: gapStr, isWordLike: false, utf16Start: lastEnd))
+    withExtendedLifetime(cfStr) {
+        if let utf16Ptr = CFStringGetCharactersPtr(cfStr) {
+            streamUTF16(UnsafeBufferPointer(start: utf16Ptr, count: length))
+        } else {
+            withUnsafeTemporaryAllocation(of: UInt16.self, capacity: length) { temp in
+                let tempBase = temp.baseAddress!
+                CFStringGetCharacters(cfStr, CFRangeMake(0, length), tempBase)
+                streamUTF16(UnsafeBufferPointer(start: UnsafePointer(tempBase), count: length))
+            }
+        }
     }
-
-    return results
 }
 
 // MARK: - Break Kind Classification
 
-/// Splits a single word segment into sub-pieces based on per-character break kind.
-/// E.g., "hello\u{00AD}world" splits into ["hello", SHY, "world"].
-func splitSegmentByBreakKind(
-    _ segment: String,
-    isWordLike: Bool,
-    start: Int,
+@inline(__always)
+private func classifyUTF16Unit(
+    _ unit: UInt16,
     whiteSpace: WhiteSpaceMode
-) -> [SegmentationPiece] {
-    var pieces: [SegmentationPiece] = []
-    var currentKind: SegmentBreakKind?
-    var currentText = ""
-    var currentStart = start
-    var currentWordLike = false
-    var offset = 0
-
-    for scalar in segment.unicodeScalars {
-        let kind = classifyBreakKindForMode(scalar, whiteSpace: whiteSpace)
-        let wordLike = kind == .text && isWordLike
-
-        if let prevKind = currentKind, kind == prevKind, wordLike == currentWordLike {
-            currentText.unicodeScalars.append(scalar)
-            offset += Int(scalar.utf16.count)
-            continue
-        }
-
-        if currentKind != nil {
-            pieces.append(SegmentationPiece(
-                text: currentText,
-                isWordLike: currentWordLike,
-                kind: currentKind!,
-                start: currentStart
-            ))
-        }
-
-        currentKind = kind
-        currentText = String(scalar)
-        currentStart = start + offset
-        currentWordLike = wordLike
-        offset += Int(scalar.utf16.count)
-    }
-
-    if let kind = currentKind {
-        pieces.append(SegmentationPiece(
-            text: currentText,
-            isWordLike: currentWordLike,
-            kind: kind,
-            start: currentStart
-        ))
-    }
-
-    return pieces
+) -> SegmentBreakKind {
+    if unit > 0x0020 && unit < 0x00A0 { return .text }
+    guard let scalar = Unicode.Scalar(unit) else { return .text }
+    return classifyBreakKindForMode(scalar, whiteSpace: whiteSpace)
 }
 
 /// Classify a scalar's break kind, respecting white-space mode.

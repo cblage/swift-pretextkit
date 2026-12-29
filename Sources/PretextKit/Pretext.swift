@@ -233,6 +233,29 @@ extension PreparedCore: SingleLineInput {
     func graphemeWidths(at index: Int) -> BreakableWidths.Row? { breakableWidths[index] }
 }
 
+extension LineBreakReader {
+    // Keep the concrete call beside the generic walk and reach so a single-file build
+    // can specialize both without exposing their implementations to package clients.
+    func nextLine(
+        start: LayoutCursor, maxWidth: Float, scale: Float?, tabStopAdvance: Float?
+    ) -> LayoutLineRange? {
+        var result: LayoutLineRange?
+        walkSingleLine(
+            self, start: start, maxWidth: maxWidth, scale: scale,
+            tabStopAdvance: tabStopAdvance, attributedZero: attributedZero
+        ) { line in
+            result = LayoutLineRange(
+                width: CGFloat(line.width),
+                start: LayoutCursor(
+                    segmentIndex: line.startSegmentIndex, graphemeIndex: line.startGraphemeIndex),
+                end: LayoutCursor(
+                    segmentIndex: line.endSegmentIndex, graphemeIndex: line.endGraphemeIndex),
+                bounds: line.bounds)
+        }
+        return result
+    }
+}
+
 /// Walk a single line from a given start position.
 /// Internal rather than private: the attributed `layoutNextLine` steps
 /// through prepared attributed text with the same walker.
@@ -243,7 +266,7 @@ extension PreparedCore: SingleLineInput {
 /// its remaining graphemes. `tabStopAdvance` overrides the core's when
 /// given.
 ///
-/// The walk reads `maxWidth` only in its three tests, `overflows` for an
+/// The walk tests its width limit in three places, `overflows` for an
 /// overlong segment and for its graphemes and `fits` for each later segment,
 /// and each one it makes is folded into the line's `bounds`, so the line is
 /// the same at every maximum width at which they hold. A line that ends at
@@ -259,11 +282,14 @@ func walkSingleLine<Input: SingleLineInput>(
     maxWidth: Float,
     scale: Float? = nil,
     tabStopAdvance: Float? = nil,
+    attributedZero: Float? = nil,
     onLine: (InternalLayoutLine) -> Void
 ) {
     let totalSegments = core.segmentCount
     guard start.segmentIndex < totalSegments else { return }
     let tabStop = tabStopAdvance ?? scaledMeasurement(core.tabStopAdvance, by: scale)
+    let limit = maxWidth + lineFitEpsilon
+    let zeroFit = attributedZero.map { scaledMeasurement($0, by: scale) }
 
     var lineW: Float = 0
     var hasContent = false
@@ -292,36 +318,34 @@ func walkSingleLine<Input: SingleLineInput>(
             return
         }
 
-        // A segment entered part-way — the tail of one an earlier line
-        // broke inside — weighs its remaining graphemes alone.
-        var w = scaledMeasurement(item.width, by: scale)
-        let graphemeStart = i == lineStart ? lineStartGrapheme : 0
-        if graphemeStart > 0, let graphemeWidths = core.graphemeWidths(at: i) {
-            w = graphemeWidths.dropFirst(graphemeStart).reduce(0) {
-                $0 + scaledMeasurement($1, by: scale)
-            }
-        }
-        let advance: Float = kind == .tab
+        var advance: Float =
+            kind == .tab
             ? getTabAdvance(lineW: lineW, tabStopAdvance: tabStop)
-            : w
+            : scaledMeasurement(item.width, by: scale)
 
         if !hasContent {
             if kind.isSimpleCollapsibleSpace { continue }
+            // A resumed word uses only its remaining graphemes. A tab always uses its stop.
+            let graphemeStart = i == lineStart ? lineStartGrapheme : 0
+            let graphemeWidths = core.graphemeWidths(at: i)
+            if graphemeStart > 0, kind != .tab, let graphemeWidths {
+                advance = graphemeWidths.dropFirst(graphemeStart).reduce(0) {
+                    $0 + scaledMeasurement($1, by: scale)
+                }
+            }
             // An overlong segment breaks inside itself: the line ends at
             // the last grapheme that fits, and the next line starts
             // there. A segment whose remaining graphemes fit after all
             // goes whole. A segment with no grapheme widths goes whole at
             // every width, and the first grapheme goes at every width, so
             // neither compares itself against the width.
-            if let graphemeWidths = core.graphemeWidths(at: i),
-                bounds.overflows(advance, past: maxWidth)
-            {
+            if let graphemeWidths, bounds.overflows(advance, pastLimit: limit) {
                 var fitted: Float = 0
                 var grapheme = graphemeStart
                 while grapheme < graphemeWidths.count {
                     let graphemeWidth = scaledMeasurement(graphemeWidths[grapheme], by: scale)
                     if grapheme > graphemeStart,
-                        bounds.overflows(fitted + graphemeWidth, past: maxWidth)
+                        bounds.overflows(fitted + graphemeWidth, pastLimit: limit)
                     {
                         break
                     }
@@ -351,8 +375,15 @@ func walkSingleLine<Input: SingleLineInput>(
             continue
         }
 
-        let fitW = lineW + scaledMeasurement(core.fitAdvance(at: i, item: item), by: scale)
-        if bounds.fits(fitW, within: maxWidth) {
+        // Only the first segment can start inside a word. Later attributed text and glue
+        // fit by their full advance. A hanging break still adds the signed, scaled zero.
+        let fitW: Float
+        if let zeroFit, kind != .softHyphen {
+            fitW = lineW + (kind == .text || kind == .glue ? advance : zeroFit)
+        } else {
+            fitW = lineW + scaledMeasurement(core.fitAdvance(at: i, item: item), by: scale)
+        }
+        if bounds.fits(fitW, withinLimit: limit) {
             lineW += advance
             if kind.canBreakAfter {
                 pendingBreakIndex = i

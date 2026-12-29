@@ -131,22 +131,25 @@ public struct LineWidthBounds: Sendable, Equatable {
 
     /// The walker's fit test, folded: whether `value` is no greater than the
     /// maximum width with the line-fit epsilon added.
-    mutating func fits(_ value: Float, within maxWidth: Float) -> Bool {
-        let fits = value <= maxWidth + lineFitEpsilon
+    @inline(__always)
+    mutating func fits(_ value: Float, withinLimit limit: Float) -> Bool {
+        let fits = value <= limit
         fold(value, fits: fits)
         return fits
     }
 
     /// The walker's overflow test, folded: whether `value` is greater than the
     /// maximum width with the line-fit epsilon added.
-    mutating func overflows(_ value: Float, past maxWidth: Float) -> Bool {
-        let overflows = value > maxWidth + lineFitEpsilon
+    @inline(__always)
+    mutating func overflows(_ value: Float, pastLimit limit: Float) -> Bool {
+        let overflows = value > limit
         fold(value, fits: !overflows)
         return overflows
     }
 
     /// A value that fit raises `fitted`, and one that did not lowers `refused`.
     /// A NaN answers the same at every width, and `max` and `min` pass over it.
+    @inline(__always)
     private mutating func fold(_ value: Float, fits: Bool) {
         if fits {
             fitted = max(fitted, value)

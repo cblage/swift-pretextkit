@@ -369,6 +369,7 @@ private struct AttributedSegmentBuilder {
     var hyphenAdvances: [Int: Float] = [:]
     var kinds: [SegmentBreakKind] = []
     var breakableWidths: [Int: ContiguousArray<Float>] = [:]
+    var rowPool = BreakableWidths.RowPool()
     var text: SegmentText.Builder
     var metrics: [VerticalMetrics.Pair] = []
     var simpleLineWalkFastPath = true
@@ -390,7 +391,7 @@ private struct AttributedSegmentBuilder {
     ) {
         widths.append(width)
         kinds.append(kind)
-        if let breakable { breakableWidths[kinds.count - 1] = breakable }
+        if let breakable { breakableWidths[kinds.count - 1] = rowPool.share(breakable) }
         self.text.append(text, range: range, breakable: breakable != nil)
         metrics.append((ascent, descent))
         if kind != .text && kind != .space && kind != .zeroWidthBreak {

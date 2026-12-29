@@ -232,6 +232,56 @@ final class AttributedLineBreakDataTests: XCTestCase {
         try check(text.scaled(by: 1.3).scaled(by: 1.1))
     }
 
+    func testSuppliedTextAndGlueFitsKeepNegativeAdvancesAndReach() throws {
+        let core = PreparedCore(
+            widths: [8, -3, 6, 2, 7, 9], lineEndFitAdvances: [8, 5, 9, 0, 8, 4],
+            lineEndPaintAdvances: [8, -3, 6, 0, 7, 9],
+            kinds: [.text, .text, .glue, .preservedSpace, .text, .text],
+            simpleLineWalkFastPath: false, breakableWidths: Array(repeating: nil, count: 6),
+            discretionaryHyphenWidth: 3, tabStopAdvance: 32,
+            chunks: [
+                PreparedLineChunk(
+                    startSegmentIndex: 0, endSegmentIndex: 6, consumedEndSegmentIndex: 6)
+            ])
+        let text = PreparedAttributedText(
+            core: core, segments: ["a", "b", "\u{A0}", " ", "c", "d"],
+            utf16Starts: Array(0..<6), utf16Lengths: Array(repeating: 1, count: 6),
+            ascents: [5, 9, 11, 3, 100, 8], descents: [1, 2, 4, 7, 8, 80], sourceLength: 6)
+        let data = try check(text)
+        let cases: [(CGFloat, Int, CGFloat, Float, Float, CGFloat, CGFloat)] = [
+            (12, 1, 8, -.infinity, 13, 5, 1),
+            (13, 2, 5, 13, 14, 9, 2),
+            (14, 4, 13, 14, 24, 11, 7),
+        ]
+        for (room, end, width, fitted, refused, ascent, descent) in cases {
+            let line = try XCTUnwrap(layoutNextLine(data, start: .start, maxWidth: room))
+            XCTAssertEqual(line.start, .start)
+            XCTAssertEqual(line.end, cursor(end))
+            XCTAssertEqual(line.width.bitPattern, width.bitPattern)
+            XCTAssertEqual(line.bounds.fitted.bitPattern, fitted.bitPattern)
+            XCTAssertEqual(line.bounds.refused.bitPattern, refused.bitPattern)
+            let pair = data.lineMetrics(of: line)
+            XCTAssertEqual(pair.ascent.bitPattern, ascent.bitPattern)
+            XCTAssertEqual(pair.descent.bitPattern, descent.bitPattern)
+        }
+        try check(text.scaled(by: 1.3).scaled(by: 1.1))
+    }
+
+    func testHangingBreakAddsTheScaledZeroWithItsSign() throws {
+        let source = attributed("\u{FFFC}\u{200B}")
+        let text = prepareAttributed(source) { _ in
+            AttachmentMetrics(width: 0, ascent: 0, descent: 0)
+        }
+        let negative = text.scaled(by: -1)
+        for value in [negative, negative.scaled(by: 1)] {
+            let data = try check(value)
+            let line = try XCTUnwrap(layoutNextLine(data, start: .start, maxWidth: 0))
+            XCTAssertEqual(line.end, cursor(2))
+            XCTAssertEqual(line.width.bitPattern, (-CGFloat.zero).bitPattern)
+            XCTAssertEqual(line.bounds.fitted.bitPattern, (-Float.zero).bitPattern)
+        }
+    }
+
     func testRepeatedRowsAcrossTheByteBoundaryKeepTheirMetricSelectors() throws {
         let distinct = Int(UInt8.max) + 2
         let count = distinct * 4 + 1
@@ -352,6 +402,30 @@ final class AttributedLineBreakDataTests: XCTestCase {
         XCTAssertNil(spelling)
         XCTAssertNil(storage)
         XCTAssertNil(worker)
+        await checkReaders(data, rooms: rooms, expected: expected)
+    }
+
+    func testConcurrentReadersKeepAllFourPackedMetricSelectors() async throws {
+        let source = attributed(String(repeating: "\u{FFFC}", count: 64))
+        let text = prepareAttributed(source) { index in
+            let slot = CGFloat(index % 4)
+            return AttachmentMetrics(width: 8, ascent: 1 + slot, descent: 4 - slot)
+        }.scaled(by: 1.125)
+        XCTAssertEqual(text.segmentCount, 64)
+        let rooms: [CGFloat] = [9, 18, 27, 36, 45, .infinity]
+        let expected = try rooms.map { room in
+            try XCTUnwrap(
+                Self.lines(
+                    count: text.segmentCount,
+                    next: { layoutNextLine(text, start: $0, maxWidth: room) },
+                    metrics: text.lineMetrics))
+        }
+        await checkReaders(text.lineBreakData(), rooms: rooms, expected: expected)
+    }
+
+    private func checkReaders(
+        _ data: AttributedLineBreakData, rooms: [CGFloat], expected: [[Line]]
+    ) async {
         let bytes = data.estimatedStorageBytes
         let readers = Readers()
         await withTaskGroup(of: (Int, [Line]?, [Line]?).self) { group in

@@ -170,76 +170,88 @@ func buildMergedSegmentation(
     _ normalized: String,
     whiteSpace: WhiteSpaceMode
 ) -> MergedSegmentation {
+    guard !normalized.isEmpty else {
+        return MergedSegmentation(texts: [], isWordLike: [], kinds: [], starts: [])
+    }
+
     let locale = getAnalysisLocale()
-    let wordSegments = segmentWords(normalized, locale: locale)
 
     var texts: [String] = []
     var wordLikes: [Bool] = []
     var kinds: [SegmentBreakKind] = []
     var starts: [Int] = []
+    var prevHasCJK: Bool? = nil
 
-    let estimatedCapacity = wordSegments.count * 2
-    texts.reserveCapacity(estimatedCapacity)
-    wordLikes.reserveCapacity(estimatedCapacity)
-    kinds.reserveCapacity(estimatedCapacity)
-    starts.reserveCapacity(estimatedCapacity)
+    streamSegmentationPieces(normalized, locale: locale, whiteSpace: whiteSpace) {
+        pieceText, pieceWordLike, pieceKind, pieceStart in
+        let count = texts.count
 
-    for seg in wordSegments {
-        let pieces = splitSegmentByBreakKind(seg.text, isWordLike: seg.isWordLike, start: seg.utf16Start, whiteSpace: whiteSpace)
-
-        for piece in pieces {
-            let isText = piece.kind == .text
-            let count = texts.count
+        if pieceKind == .text, count > 0, kinds[count - 1] == .text {
+            let prevIndex = count - 1
 
             // CJK kinsoku-start: line-start-prohibited chars merge into preceding segment
-            if isText, count > 0, kinds[count - 1] == .text,
-               isCJKLineStartProhibitedSegment(piece.text),
-               isCJK(texts[count - 1]) {
-                texts[count - 1] += piece.text
-                wordLikes[count - 1] = wordLikes[count - 1] || piece.isWordLike
-                continue
+            if isCJKLineStartProhibitedSegment(pieceText) {
+                let hasCJK: Bool
+                if let cached = prevHasCJK {
+                    hasCJK = cached
+                } else {
+                    hasCJK = isCJK(texts[prevIndex])
+                    prevHasCJK = hasCJK
+                }
+                if hasCJK {
+                    texts[prevIndex] += pieceText
+                    wordLikes[prevIndex] = wordLikes[prevIndex] || pieceWordLike
+                    return
+                }
             }
 
             // Myanmar medial glue: merge across boundaries
-            if isText, count > 0, kinds[count - 1] == .text,
-               endsWithMyanmarMedialGlue(texts[count - 1]) {
-                texts[count - 1] += piece.text
-                wordLikes[count - 1] = wordLikes[count - 1] || piece.isWordLike
-                continue
+            if endsWithMyanmarMedialGlue(texts[prevIndex]) {
+                texts[prevIndex] += pieceText
+                wordLikes[prevIndex] = wordLikes[prevIndex] || pieceWordLike
+                if prevHasCJK == false && isCJK(pieceText) { prevHasCJK = true }
+                return
             }
 
             // Arabic no-space punctuation: Arabic text + punctuation + Arabic text
-            if isText, count > 0, kinds[count - 1] == .text,
-               piece.isWordLike,
-               containsArabicScript(piece.text),
-               endsWithArabicNoSpacePunctuation(texts[count - 1]) {
-                texts[count - 1] += piece.text
-                wordLikes[count - 1] = true
-                continue
+            if pieceWordLike,
+                containsArabicScript(pieceText),
+                endsWithArabicNoSpacePunctuation(texts[prevIndex])
+            {
+                texts[prevIndex] += pieceText
+                wordLikes[prevIndex] = true
+                if prevHasCJK == false && isCJK(pieceText) { prevHasCJK = true }
+                return
             }
 
             // Repeated single-char punctuation run
-            if isText, !piece.isWordLike, count > 0, kinds[count - 1] == .text,
-               piece.text.unicodeScalars.count == 1,
-               piece.text != "-", piece.text != "—",
-               isRepeatedSingleCharRun(texts[count - 1], char: piece.text) {
-                texts[count - 1] += piece.text
-                continue
+            let pieceScalars = pieceText.unicodeScalars
+            if !pieceWordLike,
+                pieceScalars.index(after: pieceScalars.startIndex) == pieceScalars.endIndex,
+                pieceText != "-", pieceText != "—",
+                isRepeatedSingleCharRun(texts[prevIndex], char: pieceText)
+            {
+                texts[prevIndex] += pieceText
+                return
             }
 
             // Left-sticky punctuation: trailing ".", ",", etc. merge with preceding word
-            if isText, !piece.isWordLike, count > 0, kinds[count - 1] == .text,
-               (isLeftStickyPunctuationSegment(piece.text) || (piece.text == "-" && wordLikes[count - 1])) {
-                texts[count - 1] += piece.text
-                continue
+            if !pieceWordLike,
+                isLeftStickyPunctuationSegment(pieceText)
+                    || (pieceText == "-" && wordLikes[prevIndex])
+            {
+                texts[prevIndex] += pieceText
+                if prevHasCJK == false && isCJK(pieceText) { prevHasCJK = true }
+                return
             }
-
-            // Default: new segment
-            texts.append(piece.text)
-            wordLikes.append(piece.isWordLike)
-            kinds.append(piece.kind)
-            starts.append(piece.start)
         }
+
+        // Default: new segment
+        texts.append(pieceText)
+        wordLikes.append(pieceWordLike)
+        kinds.append(pieceKind)
+        starts.append(pieceStart)
+        prevHasCJK = nil
     }
 
     // Phase 2: Escaped quote attachment (backward pass)
@@ -270,26 +282,30 @@ func buildMergedSegmentation(
     seg.compact()
 
     // Phase 4: Apply remaining merge rules in sequence
-    seg = mergeGlueConnectedTextRuns(seg)
-    seg = mergeUrlLikeRuns(seg)
-    seg = mergeUrlQueryRuns(seg)
-    seg = mergeNumericRuns(seg)
-    seg = splitHyphenatedNumericRuns(seg)
-    seg = mergeAsciiPunctuationChains(seg)
-    seg = carryTrailingForwardStickyAcrossCJKBoundary(seg)
+    mergeGlueConnectedTextRuns(&seg)
+    mergeUrlLikeAndQueryRuns(&seg)
+    mergeNumericRuns(&seg)
+    splitHyphenatedNumericRuns(&seg)
+    mergeAsciiPunctuationChains(&seg)
+    carryTrailingForwardStickyAcrossCJKBoundary(&seg)
 
     // Phase 5: Split leading space+marks before Arabic text
-    for i in 0..<(seg.count - 1) {
-        guard let split = splitLeadingSpaceAndMarks(seg.texts[i]) else { continue }
-        if (seg.kinds[i] != .space && seg.kinds[i] != .preservedSpace) || seg.kinds[i + 1] != .text {
-            continue
-        }
-        if !containsArabicScript(seg.texts[i + 1]) { continue }
+    if seg.count > 1 {
+        for i in 0..<(seg.count - 1) {
+            guard seg.kinds[i] == .space || seg.kinds[i] == .preservedSpace,
+                seg.kinds[i + 1] == .text,
+                seg.texts[i].utf8.count >= 2
+            else {
+                continue
+            }
+            guard let split = splitLeadingSpaceAndMarks(seg.texts[i]) else { continue }
+            if !containsArabicScript(seg.texts[i + 1]) { continue }
 
-        seg.texts[i] = split.space
-        seg.isWordLike[i] = false
-        seg.texts[i + 1] = split.marks + seg.texts[i + 1]
-        seg.starts[i + 1] = seg.starts[i] + split.space.utf16.count
+            seg.texts[i] = split.space
+            seg.isWordLike[i] = false
+            seg.texts[i + 1] = split.marks + seg.texts[i + 1]
+            seg.starts[i + 1] = seg.starts[i] + split.space.utf16.count
+        }
     }
 
     return seg

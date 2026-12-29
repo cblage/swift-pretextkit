@@ -39,7 +39,10 @@ public struct AttributedLineBreakData: @unchecked Sendable {
             var last = min(line.end.segmentIndex, count)
             if line.end.graphemeIndex > 0 { last = min(last + 1, count) }
             guard first < last else { return (0, 0) }
-            if input.header.pairCount == 1 { last = first + 1 }
+            if input.header.pairCount == 1 {
+                let pair = input.metrics(at: first)
+                return (CGFloat(max(0, pair.ascent)), CGFloat(max(0, pair.descent)))
+            }
             var ascent: Float = 0
             var descent: Float = 0
             for index in first..<last {
@@ -68,20 +71,9 @@ public func layoutNextLine(
     tabStopAdvance: CGFloat? = nil
 ) -> LayoutLineRange? {
     prepared.storage.read { input in
-        var result: LayoutLineRange?
-        walkSingleLine(
-            input, start: start, maxWidth: Float(maxWidth), scale: input.header.scale,
-            tabStopAdvance: tabStopAdvance.map { Float($0) }
-        ) { line in
-            result = LayoutLineRange(
-                width: CGFloat(line.width),
-                start: LayoutCursor(
-                    segmentIndex: line.startSegmentIndex, graphemeIndex: line.startGraphemeIndex),
-                end: LayoutCursor(
-                    segmentIndex: line.endSegmentIndex, graphemeIndex: line.endGraphemeIndex),
-                bounds: line.bounds)
-        }
-        return result
+        input.nextLine(
+            start: start, maxWidth: Float(maxWidth), scale: input.header.scale,
+            tabStopAdvance: tabStopAdvance.map { Float($0) })
     }
 }
 
@@ -246,15 +238,23 @@ private final class LineBreakStorage: ManagedBuffer<LineBreakHeader, UInt8> {
 
 // MARK: - Borrowed line input
 
-private struct LineBreakReader: SingleLineInput {
-    let header: LineBreakHeader
-    let bytes: UnsafeRawPointer
+struct LineBreakReader: SingleLineInput {
+    fileprivate let header: LineBreakHeader
+    fileprivate let bytes: UnsafeRawPointer
 
     var segmentCount: Int { header.count }
     var tabStopAdvance: Float { header.tab }
 
+    // A supplied table can override even a text or glue advance. Only an attributed
+    // table shares one zero for all hanging breaks, including after repeated scaling.
+    var attributedZero: Float? {
+        guard let extras = header.extras else { return 0 }
+        guard case .attributed(_, let zero) = extras.ends else { return nil }
+        return zero
+    }
+
     @inline(__always)
-    func measurement(at index: Int) -> CompactMeasurements.Item {
+    private func rowOffset(at index: Int) -> Int {
         precondition(index >= 0 && index < segmentCount)
         let row: Int
         switch header.codeStride {
@@ -262,7 +262,12 @@ private struct LineBreakReader: SingleLineInput {
         case 1: row = Int(bytes.load(fromByteOffset: index, as: UInt8.self))
         default: row = Int(bytes.loadUnaligned(fromByteOffset: index * 2, as: UInt16.self))
         }
-        let offset = header.rowOffset + row * Int(header.rowStride)
+        return header.rowOffset + row * Int(header.rowStride)
+    }
+
+    @inline(__always)
+    func measurement(at index: Int) -> CompactMeasurements.Item {
+        let offset = rowOffset(at: index)
         let bits = bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
         if header.rowStride == 4 {
             return CompactMeasurements.PackedItem(rawBits: bits).unpacked()
@@ -274,13 +279,21 @@ private struct LineBreakReader: SingleLineInput {
             metric: selector)
     }
 
+    @inline(__always)
     func metrics(at index: Int) -> VerticalMetrics.Pair {
         precondition(index >= 0 && index < segmentCount)
         let pair: Int
         switch header.pairCount {
         case 0: pair = index
         case 1: pair = 0
-        default: pair = Int(measurement(at: index).metric)
+        default:
+            let offset = rowOffset(at: index)
+            if header.rowStride == 4 {
+                let bits = bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self)
+                pair = Int(CompactMeasurements.PackedItem(rawBits: bits).metric)
+            } else {
+                pair = Int(bytes.load(fromByteOffset: offset + 5, as: UInt8.self))
+            }
         }
         let offset = segmentCount * Int(header.codeStride) + pair * MemoryLayout<UInt64>.stride
         let bits = bytes.loadUnaligned(fromByteOffset: offset, as: UInt64.self)

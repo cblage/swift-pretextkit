@@ -82,9 +82,10 @@ func isEscapedQuoteClusterSegment(_ segment: String) -> Bool {
 }
 
 func endsWithArabicNoSpacePunctuation(_ segment: String) -> Bool {
-    guard !segment.isEmpty, containsArabicScript(segment) else { return false }
-    guard let last = segment.unicodeScalars.last else { return false }
-    return arabicNoSpaceTrailingPunctuation.contains(last)
+    guard let last = segment.unicodeScalars.last,
+        arabicNoSpaceTrailingPunctuation.contains(last)
+    else { return false }
+    return containsArabicScript(segment)
 }
 
 func endsWithMyanmarMedialGlue(_ segment: String) -> Bool {
@@ -102,8 +103,8 @@ func isRepeatedSingleCharRun(_ segment: String, char: String) -> Bool {
 }
 
 func splitLeadingSpaceAndMarks(_ segment: String) -> (space: String, marks: String)? {
+    guard segment.utf8.count >= 2, segment.utf8.first == 0x20 else { return nil }
     guard segment.utf16.count >= 2 else { return nil }
-    guard segment.unicodeScalars.first == " " else { return nil }
     let marks = String(segment.dropFirst())
     let allMarks = marks.unicodeScalars.allSatisfy { isCombiningMark($0) }
     guard allMarks else { return nil }
@@ -111,22 +112,63 @@ func splitLeadingSpaceAndMarks(_ segment: String) -> (space: String, marks: Stri
 }
 
 func splitTrailingForwardStickyCluster(_ text: String) -> (head: String, tail: String)? {
-    let chars = Array(text.unicodeScalars)
-    var splitIndex = chars.count
+    let scalars = text.unicodeScalars
+    var splitIndex = scalars.endIndex
 
-    while splitIndex > 0 {
-        let ch = chars[splitIndex - 1]
-        if isCombiningMark(ch) { splitIndex -= 1; continue }
-        if kinsokuEndScalars.contains(ch) || forwardStickyGlueScalars.contains(ch) {
-            splitIndex -= 1; continue
+    while splitIndex > scalars.startIndex {
+        let previous = scalars.index(before: splitIndex)
+        let ch = scalars[previous]
+        if isCombiningMark(ch)
+            || kinsokuEndScalars.contains(ch)
+            || forwardStickyGlueScalars.contains(ch)
+        {
+            splitIndex = previous
+            continue
         }
         break
     }
 
-    guard splitIndex > 0, splitIndex < chars.count else { return nil }
-    let head = String(String.UnicodeScalarView(chars[..<splitIndex]))
-    let tail = String(String.UnicodeScalarView(chars[splitIndex...]))
-    return (head, tail)
+    guard splitIndex > scalars.startIndex, splitIndex < scalars.endIndex else { return nil }
+    return (String(text[..<splitIndex]), String(text[splitIndex...]))
+}
+
+// MARK: - In-Place Compaction Helpers
+
+private func moveSegment(_ seg: inout MergedSegmentation, from read: Int, to write: Int) {
+    guard write != read else { return }
+    seg.texts[write] = seg.texts[read]
+    seg.isWordLike[write] = seg.isWordLike[read]
+    seg.kinds[write] = seg.kinds[read]
+    seg.starts[write] = seg.starts[read]
+}
+
+private func writeMergedSegment(
+    _ seg: inout MergedSegmentation,
+    at write: Int,
+    from start: Int,
+    to end: Int,
+    isWordLike: Bool,
+    kind: SegmentBreakKind
+) {
+    var totalBytes = 0
+    for index in start..<end { totalBytes += seg.texts[index].utf8.count }
+    var merged = ""
+    merged.reserveCapacity(totalBytes)
+    for index in start..<end { merged.append(seg.texts[index]) }
+    seg.texts[write] = merged
+    seg.isWordLike[write] = isWordLike
+    seg.kinds[write] = kind
+    seg.starts[write] = seg.starts[start]
+}
+
+private func truncateSegments(_ seg: inout MergedSegmentation, to count: Int) {
+    let excess = seg.texts.count - count
+    if excess > 0 {
+        seg.texts.removeLast(excess)
+        seg.isWordLike.removeLast(excess)
+        seg.kinds.removeLast(excess)
+        seg.starts.removeLast(excess)
+    }
 }
 
 // MARK: - Text Run Boundary
@@ -146,172 +188,232 @@ private func isUrlSchemeSegment(_ text: String) -> Bool {
 
 private func isUrlLikeRunStart(_ seg: MergedSegmentation, index: Int) -> Bool {
     let text = seg.texts[index]
-    if text.hasPrefix("www.") { return true }
-    if isUrlSchemeSegment(text),
-       index + 1 < seg.count,
-       seg.kinds[index + 1] == .text,
-       seg.texts[index + 1] == "//" {
+    if text.utf8.first == 0x77, text.hasPrefix("www.") { return true }
+    if index + 1 < seg.count,
+        seg.kinds[index + 1] == .text,
+        text.utf8.last == 0x3A,
+        seg.texts[index + 1] == "//",
+        isUrlSchemeSegment(text)
+    {
         return true
     }
     return false
 }
 
 private func isUrlQueryBoundarySegment(_ text: String) -> Bool {
-    text.contains("?") && (text.contains("://") || text.hasPrefix("www."))
+    guard text.utf8.count >= 4, text.utf8.contains(0x3F) else { return false }
+    return text.contains("?") && (text.contains("://") || text.hasPrefix("www."))
 }
 
-func mergeUrlLikeRuns(_ seg: MergedSegmentation) -> MergedSegmentation {
-    var result = seg
-    for i in 0..<result.count {
-        guard result.kinds[i] == .text, isUrlLikeRunStart(result, index: i) else { continue }
-        var j = i + 1
-        while j < result.count, !isTextRunBoundary(result.kinds[j]) {
-            result.texts[i] += result.texts[j]
-            result.isWordLike[i] = true
-            let endsQuery = result.texts[j].contains("?")
-            result.texts[j] = ""
-            j += 1
-            if endsQuery { break }
+func mergeUrlLikeAndQueryRuns(_ seg: inout MergedSegmentation) {
+    let count = seg.count
+    guard count > 1 else { return }
+
+    var read = 0
+    var write = 0
+
+    while read < count {
+        let startIdx = read
+        if seg.kinds[read] == .text,
+            read + 1 < count,
+            !isTextRunBoundary(seg.kinds[read + 1]),
+            isUrlLikeRunStart(seg, index: read)
+        {
+            var j = read + 1
+            while j < count, !isTextRunBoundary(seg.kinds[j]) {
+                let endsQuery = seg.texts[j].utf8.contains(0x3F) && seg.texts[j].contains("?")
+                j += 1
+                if endsQuery { break }
+            }
+            writeMergedSegment(
+                &seg, at: write, from: startIdx, to: j, isWordLike: true, kind: .text
+            )
+            read = j
+        } else {
+            if seg.texts[startIdx].isEmpty {
+                read += 1
+                continue
+            }
+            moveSegment(&seg, from: startIdx, to: write)
+            read += 1
         }
-    }
-    result.compact()
-    return result
-}
 
-func mergeUrlQueryRuns(_ seg: MergedSegmentation) -> MergedSegmentation {
-    var texts: [String] = []
-    var wordLikes: [Bool] = []
-    var kinds: [SegmentBreakKind] = []
-    var starts: [Int] = []
+        let emitted = write
+        write += 1
 
-    var i = 0
-    while i < seg.count {
-        let text = seg.texts[i]
-        texts.append(text)
-        wordLikes.append(seg.isWordLike[i])
-        kinds.append(seg.kinds[i])
-        starts.append(seg.starts[i])
-
-        if isUrlQueryBoundarySegment(text) {
-            let next = i + 1
-            if next < seg.count, !isTextRunBoundary(seg.kinds[next]) {
-                var queryText = ""
-                let queryStart = seg.starts[next]
-                var j = next
-                while j < seg.count, !isTextRunBoundary(seg.kinds[j]) {
-                    queryText += seg.texts[j]
-                    j += 1
+        if read < count,
+            !isTextRunBoundary(seg.kinds[read]),
+            isUrlQueryBoundarySegment(seg.texts[emitted])
+        {
+            let queryStart = read
+            var q = read
+            var hasContent = false
+            while q < count, !isTextRunBoundary(seg.kinds[q]) {
+                if !seg.texts[q].isEmpty { hasContent = true }
+                q += 1
+            }
+            if hasContent {
+                if q > queryStart + 1 {
+                    writeMergedSegment(
+                        &seg, at: write, from: queryStart, to: q, isWordLike: true, kind: .text
+                    )
+                } else {
+                    moveSegment(&seg, from: queryStart, to: write)
+                    seg.isWordLike[write] = true
+                    seg.kinds[write] = .text
                 }
-                if !queryText.isEmpty {
-                    texts.append(queryText)
-                    wordLikes.append(true)
-                    kinds.append(.text)
-                    starts.append(queryStart)
-                    i = j
-                    continue
-                }
+                write += 1
+                read = q
             }
         }
-        i += 1
     }
 
-    return MergedSegmentation(texts: texts, isWordLike: wordLikes, kinds: kinds, starts: starts)
+    truncateSegments(&seg, to: write)
 }
 
 // MARK: - Numeric Run Merging
 
-private func segmentContainsDecimalDigit(_ text: String) -> Bool {
-    text.unicodeScalars.contains { isDecimalDigit($0) }
-}
-
-private func isNumericRunSegment(_ text: String) -> Bool {
-    guard !text.isEmpty else { return false }
+private func classifyNumericRunSegment(_ text: String) -> (isNumeric: Bool, hasDigit: Bool) {
+    guard !text.isEmpty else { return (false, false) }
+    var hasDigit = false
     for scalar in text.unicodeScalars {
-        if isDecimalDigit(scalar) || numericJoinerChars.contains(scalar) { continue }
-        return false
-    }
-    return true
-}
-
-func mergeNumericRuns(_ seg: MergedSegmentation) -> MergedSegmentation {
-    var texts: [String] = []
-    var wordLikes: [Bool] = []
-    var kinds: [SegmentBreakKind] = []
-    var starts: [Int] = []
-
-    var i = 0
-    while i < seg.count {
-        let text = seg.texts[i]
-        let kind = seg.kinds[i]
-
-        if kind == .text, isNumericRunSegment(text), segmentContainsDecimalDigit(text) {
-            var merged = text
-            var j = i + 1
-            while j < seg.count, seg.kinds[j] == .text, isNumericRunSegment(seg.texts[j]) {
-                merged += seg.texts[j]
-                j += 1
-            }
-            texts.append(merged)
-            wordLikes.append(true)
-            kinds.append(.text)
-            starts.append(seg.starts[i])
-            i = j
+        let value = scalar.value
+        if value >= 0x30 && value <= 0x39 {
+            hasDigit = true
             continue
         }
-
-        texts.append(text)
-        wordLikes.append(seg.isWordLike[i])
-        kinds.append(kind)
-        starts.append(seg.starts[i])
-        i += 1
+        if numericJoinerChars.contains(scalar) { continue }
+        if value >= 0x80 && isDecimalDigit(scalar) {
+            hasDigit = true
+            continue
+        }
+        return (false, false)
     }
-
-    return MergedSegmentation(texts: texts, isWordLike: wordLikes, kinds: kinds, starts: starts)
+    return (true, hasDigit)
 }
 
-// MARK: - Hyphenated Numeric Splitting
+func mergeNumericRuns(_ seg: inout MergedSegmentation) {
+    let count = seg.count
+    guard count > 0 else { return }
 
-func splitHyphenatedNumericRuns(_ seg: MergedSegmentation) -> MergedSegmentation {
-    var texts: [String] = []
-    var wordLikes: [Bool] = []
-    var kinds: [SegmentBreakKind] = []
-    var starts: [Int] = []
+    var read = 0
+    var write = 0
 
-    for i in 0..<seg.count {
-        let text = seg.texts[i]
-        if seg.kinds[i] == .text, text.contains("-") {
-            let parts = text.split(separator: "-", omittingEmptySubsequences: false).map(String.init)
-            var shouldSplit = parts.count > 1
-            if shouldSplit {
-                for part in parts {
-                    if part.isEmpty || !segmentContainsDecimalDigit(part) || !isNumericRunSegment(part) {
-                        shouldSplit = false
-                        break
-                    }
+    while read < count {
+        let startIdx = read
+        if seg.kinds[read] == .text,
+            !seg.isWordLike[read] || (read + 1 < count && seg.kinds[read + 1] == .text),
+            let first = seg.texts[read].utf8.first,
+            first >= 0x80 || (first >= 0x2B && first <= 0x3A)
+        {
+            let classification = classifyNumericRunSegment(seg.texts[read])
+            if classification.isNumeric && classification.hasDigit {
+                var j = read + 1
+                while j < count,
+                    seg.kinds[j] == .text,
+                    let nextFirst = seg.texts[j].utf8.first,
+                    nextFirst >= 0x80 || (nextFirst >= 0x2B && nextFirst <= 0x3A),
+                    classifyNumericRunSegment(seg.texts[j]).isNumeric
+                {
+                    j += 1
                 }
-            }
-
-            if shouldSplit {
-                var offset = 0
-                for (j, part) in parts.enumerated() {
-                    let splitText = j < parts.count - 1 ? part + "-" : part
-                    texts.append(splitText)
-                    wordLikes.append(true)
-                    kinds.append(.text)
-                    starts.append(seg.starts[i] + offset)
-                    offset += splitText.utf16.count
+                if j > startIdx + 1 {
+                    writeMergedSegment(
+                        &seg, at: write, from: startIdx, to: j, isWordLike: true, kind: .text
+                    )
+                } else {
+                    moveSegment(&seg, from: startIdx, to: write)
+                    seg.isWordLike[write] = true
                 }
+                read = j
+                write += 1
                 continue
             }
         }
 
-        texts.append(text)
-        wordLikes.append(seg.isWordLike[i])
-        kinds.append(seg.kinds[i])
-        starts.append(seg.starts[i])
+        moveSegment(&seg, from: startIdx, to: write)
+        read += 1
+        write += 1
     }
 
-    return MergedSegmentation(texts: texts, isWordLike: wordLikes, kinds: kinds, starts: starts)
+    truncateSegments(&seg, to: write)
+}
+
+// MARK: - Hyphenated Numeric Splitting
+
+private func hyphenatedNumericParts(_ text: String) -> [Substring]? {
+    let utf8 = text.utf8
+    guard utf8.count >= 3,
+        let first = utf8.first,
+        first >= 0x80 || (first >= 0x2B && first <= 0x3A && first != 0x2D),
+        utf8.contains(0x2D)
+    else {
+        return nil
+    }
+    let classification = classifyNumericRunSegment(text)
+    guard classification.isNumeric, classification.hasDigit, text.contains("-") else {
+        return nil
+    }
+    let parts = text.split(separator: "-", omittingEmptySubsequences: false)
+    guard parts.count > 1 else { return nil }
+    for part in parts {
+        if part.isEmpty || !part.unicodeScalars.contains(where: isDecimalDigit) {
+            return nil
+        }
+    }
+    return parts
+}
+
+func splitHyphenatedNumericRuns(_ seg: inout MergedSegmentation) {
+    let oldCount = seg.count
+    guard oldCount > 0 else { return }
+
+    var firstSplit = -1
+    var totalExtra = 0
+    for i in 0..<oldCount {
+        guard seg.kinds[i] == .text, let parts = hyphenatedNumericParts(seg.texts[i]) else {
+            continue
+        }
+        if firstSplit < 0 { firstSplit = i }
+        totalExtra += parts.count - 1
+    }
+    guard totalExtra > 0 else { return }
+
+    let newCount = oldCount + totalExtra
+    seg.texts.append(contentsOf: repeatElement("", count: totalExtra))
+    seg.isWordLike.append(contentsOf: repeatElement(false, count: totalExtra))
+    seg.kinds.append(contentsOf: repeatElement(SegmentBreakKind.text, count: totalExtra))
+    seg.starts.append(contentsOf: repeatElement(0, count: totalExtra))
+
+    var writeEnd = newCount
+    var read = oldCount - 1
+    while read >= firstSplit {
+        if seg.kinds[read] == .text {
+            let text = seg.texts[read]
+            if let parts = hyphenatedNumericParts(text) {
+                let writeStart = writeEnd - parts.count
+                let baseStart = seg.starts[read]
+                var offset = 0
+                for (j, part) in parts.enumerated() {
+                    var splitText = String(part)
+                    if j < parts.count - 1 { splitText.append("-") }
+                    let dest = writeStart + j
+                    seg.texts[dest] = splitText
+                    seg.isWordLike[dest] = true
+                    seg.kinds[dest] = .text
+                    seg.starts[dest] = baseStart + offset
+                    offset += splitText.utf16.count
+                }
+                writeEnd = writeStart
+                read -= 1
+                continue
+            }
+        }
+
+        writeEnd -= 1
+        moveSegment(&seg, from: read, to: writeEnd)
+        read -= 1
+    }
 }
 
 // MARK: - ASCII Punctuation Chain Merging
@@ -328,132 +430,135 @@ private func isAsciiPunctuationChainSegment(_ text: String) -> Bool {
 }
 
 private func hasTrailingAsciiPunctuationJoiners(_ text: String) -> Bool {
+    guard let lastByte = text.utf8.last,
+        lastByte == 0x2C || lastByte == 0x3A || lastByte == 0x3B
+    else { return false }
     guard let last = text.last else { return false }
     return last == "," || last == ":" || last == ";"
 }
 
-func mergeAsciiPunctuationChains(_ seg: MergedSegmentation) -> MergedSegmentation {
-    var texts: [String] = []
-    var wordLikes: [Bool] = []
-    var kinds: [SegmentBreakKind] = []
-    var starts: [Int] = []
+func mergeAsciiPunctuationChains(_ seg: inout MergedSegmentation) {
+    let count = seg.count
+    guard count > 1 else { return }
 
-    var i = 0
-    while i < seg.count {
-        let text = seg.texts[i]
-        let kind = seg.kinds[i]
-        let wordLike = seg.isWordLike[i]
+    var read = 0
+    var write = 0
 
-        if kind == .text, wordLike, isAsciiPunctuationChainSegment(text) {
-            var merged = text
-            var j = i + 1
-
-            while hasTrailingAsciiPunctuationJoiners(merged),
-                  j < seg.count,
-                  seg.kinds[j] == .text,
-                  seg.isWordLike[j],
-                  isAsciiPunctuationChainSegment(seg.texts[j]) {
-                merged += seg.texts[j]
+    while read < count {
+        let startIdx = read
+        if seg.kinds[read] == .text,
+            seg.isWordLike[read],
+            read + 1 < count,
+            seg.kinds[read + 1] == .text,
+            seg.isWordLike[read + 1],
+            hasTrailingAsciiPunctuationJoiners(seg.texts[read]),
+            isAsciiPunctuationChainSegment(seg.texts[read])
+        {
+            var j = read + 1
+            var trailingJoiner = true
+            while trailingJoiner,
+                j < count,
+                seg.kinds[j] == .text,
+                seg.isWordLike[j],
+                isAsciiPunctuationChainSegment(seg.texts[j])
+            {
+                trailingJoiner = hasTrailingAsciiPunctuationJoiners(seg.texts[j])
                 j += 1
             }
-
-            texts.append(merged)
-            wordLikes.append(true)
-            kinds.append(.text)
-            starts.append(seg.starts[i])
-            i = j
-            continue
+            if j > startIdx + 1 {
+                writeMergedSegment(
+                    &seg, at: write, from: startIdx, to: j, isWordLike: true, kind: .text
+                )
+            } else {
+                moveSegment(&seg, from: startIdx, to: write)
+            }
+            read = j
+        } else {
+            moveSegment(&seg, from: startIdx, to: write)
+            read += 1
         }
-
-        texts.append(text)
-        wordLikes.append(wordLike)
-        kinds.append(kind)
-        starts.append(seg.starts[i])
-        i += 1
+        write += 1
     }
 
-    return MergedSegmentation(texts: texts, isWordLike: wordLikes, kinds: kinds, starts: starts)
+    truncateSegments(&seg, to: write)
 }
 
 // MARK: - Glue-Connected Text Run Merging
 
-func mergeGlueConnectedTextRuns(_ seg: MergedSegmentation) -> MergedSegmentation {
-    var texts: [String] = []
-    var wordLikes: [Bool] = []
-    var kinds: [SegmentBreakKind] = []
-    var starts: [Int] = []
+private func absorbTrailingGlueAndText(
+    _ seg: MergedSegmentation,
+    count: Int,
+    read: inout Int,
+    wordLike: inout Bool
+) {
+    while read < count, seg.kinds[read] == .glue {
+        while read < count, seg.kinds[read] == .glue { read += 1 }
+        if read < count, seg.kinds[read] == .text {
+            wordLike = wordLike || seg.isWordLike[read]
+            read += 1
+        }
+    }
+}
+
+func mergeGlueConnectedTextRuns(_ seg: inout MergedSegmentation) {
+    let count = seg.count
+    guard count > 0 else { return }
 
     var read = 0
-    while read < seg.count {
-        var text = seg.texts[read]
-        var wordLike = seg.isWordLike[read]
-        var kind = seg.kinds[read]
-        var start = seg.starts[read]
+    var write = 0
 
+    while read < count {
+        let startIdx = read
+        let kind = seg.kinds[read]
         if kind == .glue {
-            var glueText = text
-            let glueStart = start
             read += 1
-            while read < seg.count, seg.kinds[read] == .glue {
-                glueText += seg.texts[read]
+            while read < count, seg.kinds[read] == .glue { read += 1 }
+            if read < count, seg.kinds[read] == .text {
+                var wordLike = seg.isWordLike[read]
                 read += 1
-            }
-
-            if read < seg.count, seg.kinds[read] == .text {
-                text = glueText + seg.texts[read]
-                wordLike = seg.isWordLike[read]
-                kind = .text
-                start = glueStart
-                read += 1
+                absorbTrailingGlueAndText(seg, count: count, read: &read, wordLike: &wordLike)
+                writeMergedSegment(
+                    &seg, at: write, from: startIdx, to: read, isWordLike: wordLike, kind: .text
+                )
+            } else if read > startIdx + 1 {
+                writeMergedSegment(
+                    &seg, at: write, from: startIdx, to: read, isWordLike: false, kind: .glue
+                )
             } else {
-                texts.append(glueText)
-                wordLikes.append(false)
-                kinds.append(.glue)
-                starts.append(glueStart)
-                continue
+                moveSegment(&seg, from: startIdx, to: write)
+                seg.isWordLike[write] = false
             }
+        } else if kind == .text, read + 1 < count, seg.kinds[read + 1] == .glue {
+            var wordLike = seg.isWordLike[read]
+            read += 1
+            absorbTrailingGlueAndText(seg, count: count, read: &read, wordLike: &wordLike)
+            writeMergedSegment(
+                &seg, at: write, from: startIdx, to: read, isWordLike: wordLike, kind: .text
+            )
         } else {
+            moveSegment(&seg, from: startIdx, to: write)
             read += 1
         }
-
-        if kind == .text {
-            while read < seg.count, seg.kinds[read] == .glue {
-                var glueText = ""
-                while read < seg.count, seg.kinds[read] == .glue {
-                    glueText += seg.texts[read]
-                    read += 1
-                }
-                if read < seg.count, seg.kinds[read] == .text {
-                    text += glueText + seg.texts[read]
-                    wordLike = wordLike || seg.isWordLike[read]
-                    read += 1
-                    continue
-                }
-                text += glueText
-            }
-        }
-
-        texts.append(text)
-        wordLikes.append(wordLike)
-        kinds.append(kind)
-        starts.append(start)
+        write += 1
     }
 
-    return MergedSegmentation(texts: texts, isWordLike: wordLikes, kinds: kinds, starts: starts)
+    truncateSegments(&seg, to: write)
 }
 
 // MARK: - CJK Forward-Sticky Carry
 
-func carryTrailingForwardStickyAcrossCJKBoundary(_ seg: MergedSegmentation) -> MergedSegmentation {
-    var result = seg
-    for i in 0..<(result.count - 1) {
-        guard result.kinds[i] == .text, result.kinds[i + 1] == .text else { continue }
-        guard isCJK(result.texts[i]), isCJK(result.texts[i + 1]) else { continue }
+func carryTrailingForwardStickyAcrossCJKBoundary(_ seg: inout MergedSegmentation) {
+    guard seg.count > 1 else { return }
+    for i in 0..<(seg.count - 1) {
+        guard seg.kinds[i] == .text, seg.kinds[i + 1] == .text else { continue }
+        guard let lastByte = seg.texts[i].utf8.last, lastByte == 0x27 || lastByte >= 0x80 else {
+            continue
+        }
+        guard isCJK(seg.texts[i]), isCJK(seg.texts[i + 1]) else { continue }
 
-        guard let split = splitTrailingForwardStickyCluster(result.texts[i]) else { continue }
-        result.texts[i] = split.head
-        result.texts[i + 1] = split.tail + result.texts[i + 1]
-        result.starts[i + 1] = result.starts[i] + split.head.utf16.count
+        guard let split = splitTrailingForwardStickyCluster(seg.texts[i]) else { continue }
+        seg.texts[i] = split.head
+        seg.texts[i + 1] = split.tail + seg.texts[i + 1]
+        seg.starts[i + 1] = seg.starts[i] + split.head.utf16.count
     }
-    return result
 }

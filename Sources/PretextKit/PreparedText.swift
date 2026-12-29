@@ -208,6 +208,41 @@ extension PreparedCore {
 enum BreakableWidths: RandomAccessCollection, Sendable {
     typealias Row = ContiguousArray<Float>
 
+    /// Only the builder for one preparation holds the lookup. A row has no spelling or style.
+    struct RowPool {
+        private struct Key: Hashable {
+            let row: Row
+
+            static func == (lhs: Self, rhs: Self) -> Bool {
+                lhs.row.count == rhs.row.count
+                    && lhs.row.elementsEqual(rhs.row) {
+                        $0.bitPattern == $1.bitPattern
+                    }
+            }
+
+            func hash(into hasher: inout Hasher) {
+                row.withUnsafeBufferPointer { hasher.combine(bytes: UnsafeRawBufferPointer($0)) }
+            }
+        }
+
+        private var first: Key?
+        private var known: Set<Key> = []
+
+        mutating func share(_ row: Row) -> Row {
+            let key = Key(row: row)
+            // A single distinct row needs no hash table, even when it occurs many times.
+            guard let first else {
+                self.first = key
+                return row
+            }
+            if known.isEmpty {
+                if first == key { return first.row }
+                known.insert(first)
+            }
+            return known.insert(key).memberAfterInsert.row
+        }
+    }
+
     case dense([Row?])
     case sparse(count: Int, rows: [Int: Row])
 
@@ -242,9 +277,24 @@ enum BreakableWidths: RandomAccessCollection, Sendable {
         rows.isEmpty ? 0 : 64 + rows.capacity * MemoryLayout<(Int, Row)>.stride
     }
 
+    // The collection keeps all native buffers alive throughout a count or scale. Equal
+    // elements in separately supplied buffers still occupy separate allocations.
+    private static func bufferID(_ row: Row) -> UInt {
+        row.withUnsafeBufferPointer { UInt(bitPattern: $0.baseAddress) }
+    }
+
     var bufferBytes: Int {
+        var first: UInt?
+        var others = Set<UInt>()
         func bytes(_ row: Row) -> Int {
-            row.capacity == 0 ? 0 : 32 + row.capacity * MemoryLayout<Float>.stride
+            guard row.capacity > 0 else { return 0 }
+            let id = Self.bufferID(row)
+            if let first {
+                guard first != id, others.insert(id).inserted else { return 0 }
+            } else {
+                first = id
+            }
+            return 32 + row.capacity * MemoryLayout<Float>.stride
         }
         switch self {
         case .dense(let rows):
@@ -257,10 +307,14 @@ enum BreakableWidths: RandomAccessCollection, Sendable {
     }
 
     func scaled(by factor: Float) -> Self {
+        var copies: [UInt: Row] = [:]
         func scale(_ row: Row) -> Row {
+            let id = Self.bufferID(row)
+            if let copy = copies[id] { return copy }
             var result = Row()
             result.reserveCapacity(row.count)
             for width in row { result.append(width * factor) }
+            copies[id] = result
             return result
         }
         switch self {
